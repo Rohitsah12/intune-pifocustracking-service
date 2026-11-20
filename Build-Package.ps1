@@ -53,6 +53,24 @@ $version = (Get-Content $versionFile -Raw).Trim()
 
 Write-Host "==== Build-Package.ps1 (env=$($cfg.EnvName) version=$version) ===="
 
+# --- 0. One version everywhere -----------------------------------------------
+# version.txt is the single source of truth for the service binaries, the
+# Electron app and this package (.\Set-PiFocusVersion.ps1 sets it everywhere).
+# Checked before MSBuild, so a mismatch stops at once: otherwise the binaries
+# would report one version while Intune detection uses another.
+foreach ($vh in @(
+    @{ File = (Join-Path $SolutionDir 'WindowService\Version.h'); Macro = 'PIFOCUS_WINDOW_VERSION_STRING' },
+    @{ File = (Join-Path $SolutionDir 'HelperService\Version.h'); Macro = 'PIFOCUS_HELPER_VERSION_STRING' }
+)) {
+    if (-not (Test-Path $vh.File)) { throw "REFUSING TO PACKAGE: $($vh.File) not found (check -SolutionDir)." }
+    $m = [regex]::Match((Get-Content $vh.File -Raw), "#define\s+$($vh.Macro)\s+""([^""]*)""")
+    if (-not $m.Success) { throw "REFUSING TO PACKAGE: $($vh.Macro) not found in $($vh.File)." }
+    if ($m.Groups[1].Value -ne $version) {
+        throw "REFUSING TO PACKAGE: $($vh.File) says $($m.Groups[1].Value) but version.txt says $version. Run .\Set-PiFocusVersion.ps1 <version> to set one version everywhere, then re-run."
+    }
+}
+Write-Host "Version check: WindowService + HelperService Version.h = $version (matches version.txt)"
+
 # --- 1. Build C++ solution ---------------------------------------------------
 if (-not $SkipBuild) {
     $msbuild = "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\amd64\MSBuild.exe"
@@ -75,6 +93,17 @@ foreach ($required in @('WindowService.exe','HelperService.exe','libcrypto-3-x64
     $p = Join-Path $binOutDir $required
     if (-not (Test-Path $p)) { throw "Build output missing: $p" }
 }
+
+# The built binaries must carry the same version too (catches -SkipBuild with
+# an older WindowService.exe / HelperService.exe left in the output folder).
+foreach ($exe in @('WindowService.exe','HelperService.exe')) {
+    $vi = (Get-Item (Join-Path $binOutDir $exe)).VersionInfo
+    $exeVer = '{0}.{1}.{2}' -f $vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart
+    if ($exeVer -ne $version) {
+        throw "REFUSING TO PACKAGE: $(Join-Path $binOutDir $exe) is version $exeVer but version.txt says $version. Rebuild without -SkipBuild."
+    }
+}
+Write-Host "Version check: WindowService.exe + HelperService.exe FileVersion = $version"
 
 # --- 1b. Freshness sanity check on the C++ output ---------------------------
 # Guards against the exact class of bug Drashti / Jahanvi laptops showed in
