@@ -37,20 +37,18 @@ Write-Host "Registry: $HklmRoot"
 cmd.exe /c "sc stop `"$ServiceName`" >nul 2>&1"
 Start-Sleep 3
 
-# Try get PID
-$pidLine = cmd.exe /c "sc queryex `"$ServiceName`"" | Select-String "PID"
-
-if ($pidLine) {
-    try {
-        $servicePid = ($pidLine -split ":")[1].Trim()
-        if ($servicePid -ne "0") {
-            Write-Host "Force killing service PID $servicePid"
-            cmd.exe /c "taskkill /F /PID $servicePid /T >nul 2>&1"
-        }
-    }
-    catch {
-        Write-Host "Could not parse PID"
-    }
+# Service PID from CIM, not from `sc queryex` text (localized output).
+$servicePid = 0
+try {
+    $svcCim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+    if ($svcCim) { $servicePid = [int]$svcCim.ProcessId }
+}
+catch {
+    Write-Host "Could not read the service PID: $_"
+}
+if ($servicePid -gt 0) {
+    Write-Host "Force killing service PID $servicePid"
+    cmd.exe /c "taskkill /F /PID $servicePid /T >nul 2>&1"
 }
 
 # Kill helper silently -- ONLY our env's helper (both prod and stage ship a

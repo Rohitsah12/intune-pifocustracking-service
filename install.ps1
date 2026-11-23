@@ -229,20 +229,19 @@ Start-Sleep 3
 cmd.exe /c "sc config $ServiceName start= disabled" | Out-Null
 cmd.exe /c ('sc failure ' + $ServiceName + ' reset= 0 actions= ""') | Out-Null
 
-# Try get PID
-$pidLine = cmd.exe /c "sc queryex $ServiceName" | Select-String "PID"
-
-if ($pidLine) {
-    try {
-        $servicePid = ($pidLine -split ":")[1].Trim()
-        if ($servicePid -ne "0") {
-            Write-Log "Force killing service PID $servicePid"
-            taskkill /F /PID $servicePid /T | Out-Null
-        }
-    }
-    catch {
-        Write-Log "Could not parse service PID"
-    }
+# Service PID from CIM, not from `sc queryex` text: sc.exe output is
+# localized, so parsing it for "PID" is not reliable on non-English Windows.
+$servicePid = 0
+try {
+    $svcCim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+    if ($svcCim) { $servicePid = [int]$svcCim.ProcessId }
+}
+catch {
+    Write-Log "Could not read the service PID: $_"
+}
+if ($servicePid -gt 0) {
+    Write-Log "Force killing service PID $servicePid"
+    taskkill /F /PID $servicePid /T | Out-Null
 }
 
 # ------------------------------
@@ -394,8 +393,9 @@ cmd.exe /c "sc delete $ServiceName" | Out-Null
 
 $waitSec = 0
 while ($waitSec -lt 30) {
-    $svcCheck = cmd.exe /c "sc query $ServiceName" 2>&1
-    if ($svcCheck -match "1060") { break }   # 1060 = service does not exist
+    # Ask the SCM directly instead of matching `sc query` text for "1060"
+    # (localized output). Get-Service returns nothing once the service is gone.
+    if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
     Write-Log "Waiting for service deletion... ($waitSec s)"
     Start-Sleep 2
     $waitSec += 2
@@ -557,19 +557,40 @@ Write-Log "----------------------------------------------------------------"
 # with a stale helper.
 Write-Log "Creating Windows service..."
 
-$binPath = '"' + $ServiceExe + ' --service"'
+# The executable path MUST be quoted inside the ImagePath. The old value,
+#   "C:\Program Files\PiFocus\Agent\WindowService.exe --service"
+# reached the registry as an UNQUOTED path with spaces, which Windows resolves
+# by trying C:\Program.exe, then C:\Program Files\PiFocus\Agent\WindowService.exe:
+# the classic "unquoted service path" privilege-escalation finding (a SYSTEM
+# service would run whatever sits at C:\Program.exe). sc.exe reads \" as a
+# literal quote, so this produces ImagePath = "C:\...\WindowService.exe" --service
+# (the same form the Electron installer uses).
+$binPath = '"\"' + $ServiceExe + '\" --service"'
+$expectedImagePath = '"' + $ServiceExe + '" --service'
 
 $createCmd = "sc create $ServiceName binPath= $binPath start= auto DisplayName= `"$($cfg.ServiceDisplayName)`" obj= LocalSystem"
 
 Write-Log "CREATE CMD: $createCmd"
 
 $createResult = cmd.exe /c $createCmd
-Write-Log "SC CREATE result: $createResult"
+$createExit = $LASTEXITCODE
+Write-Log "SC CREATE result (exit $createExit): $createResult"
 
-if ($createResult -notmatch "SUCCESS") {
-    Write-Log "SERVICE CREATION FAILED" "ERROR"
+# Judge by sc.exe's exit code, not by the word "SUCCESS": the text is
+# localized ("ERFOLG", "REUSSITE", ...) and a successful create on a
+# non-English Windows was treated as a failure.
+if ($createExit -ne 0) {
+    Write-Log "SERVICE CREATION FAILED (sc.exe exit $createExit)" "ERROR"
     exit 1
 }
+
+# Prove the registration is what we meant, straight from the registry.
+$actualImagePath = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+if ($actualImagePath -ne $expectedImagePath) {
+    Write-Log "SERVICE IMAGEPATH WRONG: expected [$expectedImagePath], got [$actualImagePath]" "ERROR"
+    exit 1
+}
+Write-Log "ImagePath verified (quoted): $actualImagePath"
 
 cmd.exe /c "sc description $ServiceName `"$($cfg.ServiceDescription)`"" | Out-Null
 cmd.exe /c "sc privs $ServiceName SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege"
