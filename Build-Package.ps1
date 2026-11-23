@@ -209,7 +209,7 @@ Copy-Item (Join-Path $PSScriptRoot 'version.txt')    $stagingRoot
 # mis-read as a .NET substitution token. -match only TESTS; the new line is
 # assigned literally.
 function Set-StagedVersion {
-    param([string]$File, [string]$LinePattern, [string]$NewLine)
+    param([string]$File, [string]$LinePattern, [string]$NewLine, [string]$What = "version=$version")
     if (-not (Test-Path $File)) { throw "Set-StagedVersion: staged file missing: $File" }
     $lines = @(Get-Content -LiteralPath $File)
     $matched = $false
@@ -220,7 +220,7 @@ function Set-StagedVersion {
         throw "Set-StagedVersion: pattern '$LinePattern' not found in $File -- the version line changed shape; update Build-Package.ps1."
     }
     Set-Content -LiteralPath $File -Value $lines -Encoding UTF8
-    Write-Host "  stamped version=$version into $(Split-Path $File -Leaf)"
+    Write-Host "  stamped $What into $(Split-Path $File -Leaf)"
 }
 Write-Host "Stamping version=$version into staged install.ps1 + detect.ps1 (source of truth: version.txt)..."
 Set-StagedVersion -File (Join-Path $stagingRoot 'install.ps1') `
@@ -239,6 +239,28 @@ if ($stampedDetect -notmatch [regex]::Escape("'" + $version + "'")) {
     throw "detect.ps1 version stamp verification failed (expected $version)"
 }
 Write-Host "  verified: install.ps1 + detect.ps1 both carry version $version"
+
+# detect.ps1 runs standalone (no Env-Config.ps1 next to it on the device), so
+# its install dir and service name are literals. Stamp them from the env
+# config too: before this, the STAGE package's detect.ps1 still checked the
+# PROD dir, so on a stage device Intune reported "not installed" forever and
+# re-ran install.ps1 on every sync.
+$stagedDetect = Join-Path $stagingRoot 'detect.ps1'
+Set-StagedVersion -File $stagedDetect `
+    -LinePattern "^\s*\`$InstallDir\s*=\s*'" `
+    -NewLine ("`$InstallDir    = '" + $cfg.InstallDir + "'") `
+    -What ("InstallDir=" + $cfg.InstallDir)
+Set-StagedVersion -File $stagedDetect `
+    -LinePattern "^\s*\`$ServiceName\s*=\s*'" `
+    -NewLine ("`$ServiceName   = '" + $cfg.ServiceName + "'") `
+    -What ("ServiceName=" + $cfg.ServiceName)
+$stampedDetect = Get-Content $stagedDetect -Raw
+foreach ($expect in @("'" + $cfg.InstallDir + "'", "'" + $cfg.ServiceName + "'")) {
+    if ($stampedDetect -notmatch [regex]::Escape($expect)) {
+        throw "detect.ps1 env stamp verification failed (expected $expect)"
+    }
+}
+Write-Host "  verified: detect.ps1 checks $($cfg.InstallDir) and service $($cfg.ServiceName)"
 
 # env.txt marker so a direct `.\install.ps1` inside this staging folder
 # (or later, inside the extracted .intunewin on a device) defaults to the

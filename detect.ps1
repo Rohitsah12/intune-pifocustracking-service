@@ -14,14 +14,23 @@
 #     when Intune polls (crash-loop, admin manually stopped, boot-time
 #     race), Intune concludes "not installed" and triggers a redeploy --
 #     which is worse than the transient stopped state.
-#   - Just: does the versioned executable + version file exist, and does
-#     the version match? If yes => installed. Everything else is out of
-#     scope for the DETECTION script (use the DIAGNOSIS script for
-#     runtime health).
+#   - Just: does the versioned executable + version file exist, does the
+#     version match, and is the service REGISTERED against that executable?
+#     If yes => installed. Everything else is out of scope for the DETECTION
+#     script (use the DIAGNOSIS script for runtime health).
+#   - Registered is an install state, not a runtime state: a deleted service
+#     (sc delete, a cleaner, a failed upgrade) leaves the files and
+#     version.txt behind, and without this check Intune kept reporting
+#     "installed" and never put the service back.
+#
+# The three values below are the PROD defaults. Build-Package.ps1 rewrites
+# them in the staged copy from Env-Config.ps1 ($TargetVersion from
+# version.txt), so a stage package checks the stage install dir and service.
 # ===========================================================================
 
 $TargetVersion = '1.0.6'
 $InstallDir    = 'C:\Program Files\PiFocus\Agent'
+$ServiceName   = 'PiFocusWindowService'
 $ServiceExe    = Join-Path $InstallDir 'WindowService.exe'
 $VersionFile   = Join-Path $InstallDir 'version.txt'
 
@@ -49,6 +58,24 @@ if ($installedVersion -ne $TargetVersion) {
     exit 1
 }
 
-# --- 4. INSTALLED (Intune expects any STDOUT for a positive detection) -----
+# --- 4. service registered, and registered against OUR executable? ---------
+# Read the SCM registry key, not `sc qc` / Get-Service output: sc.exe output
+# is localized, and the ImagePath is the only thing that tells us the
+# registration points at this install (not at another installer's copy).
+$svcKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+$imagePath = $null
+try {
+    $imagePath = (Get-ItemProperty -LiteralPath $svcKey -Name ImagePath -ErrorAction Stop).ImagePath
+} catch {
+    Write-Host "NOT INSTALLED: service '$ServiceName' is not registered"
+    exit 1
+}
+if (-not $imagePath -or
+    $imagePath.IndexOf($ServiceExe, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    Write-Host "NOT INSTALLED: service '$ServiceName' is registered against '$imagePath', not '$ServiceExe'"
+    exit 1
+}
+
+# --- 5. INSTALLED (Intune expects any STDOUT for a positive detection) -----
 Write-Host "INSTALLED: PiFocus Agent version $installedVersion"
 exit 0
