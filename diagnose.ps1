@@ -49,7 +49,7 @@ $HklmRoot     = 'HKLM:\SOFTWARE\PiFocus'
 $HkcuHelper   = 'Software\PiFocus\Helper'
 $PauseEvent   = 'Global\PiFocusPauseEvent'
 
-$AgentSiblingDlls = @("libcrypto-3-x64.dll","libssl-3-x64.dll","sentry.dll","crashpad_handler.exe","vcruntime140_1.dll")
+$AgentSiblingDlls = @("libcrypto-3-x64.dll","libssl-3-x64.dll","sentry.dll","vcruntime140_1.dll")
 $CrtDlls          = @("MSVCP140.dll","VCRUNTIME140.dll","VCRUNTIME140_1.dll")
 
 # Electron app paths - filled in after we know the active user (Section 0)

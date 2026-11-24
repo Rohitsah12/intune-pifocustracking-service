@@ -154,7 +154,7 @@ $WindowPauseSyncMarkers = @('SET_TRACKING_ENABLED')
 #      never categorize URLs.
 Write-Log "----------------------------------------------------------------"
 Write-Log "PACKAGE INVENTORY (what this install is about to deploy):"
-foreach ($f in @('WindowService.exe','HelperService.exe','libcrypto-3-x64.dll','libssl-3-x64.dll','sentry.dll','crashpad_handler.exe','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','sentry.h')) {
+foreach ($f in @('WindowService.exe','HelperService.exe','libcrypto-3-x64.dll','libssl-3-x64.dll','sentry.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','sentry.h')) {
     $sp = Join-Path $BinDir $f
     if (Test-Path -LiteralPath $sp) {
         $fi = Get-Item -LiteralPath $sp
@@ -363,7 +363,6 @@ $RequiredFiles = @(
     "libcrypto-3-x64.dll",
     "libssl-3-x64.dll",
     "sentry.dll",
-    "crashpad_handler.exe",
     "msvcp140.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
@@ -431,7 +430,6 @@ $InstallSupportFiles = @(
     "libcrypto-3-x64.dll",
     "libssl-3-x64.dll",
     "sentry.dll",
-    "crashpad_handler.exe",
     "msvcp140.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll"
@@ -463,6 +461,17 @@ foreach ($f in $InstallSupportFiles) {
 # sentry.h is a dev header, not a runtime dependency -- plain copy is fine.
 Copy-Item (Join-Path $BinDir "sentry.h") $ProgramDataDir -Force
 
+# crashpad_handler.exe is no longer shipped: crash reporting is off by default
+# (opt-in only, HKLM EnableCrashReporting=1) and the handler only ran when it
+# was on. Remove the unsigned copy older packages left behind.
+foreach ($dir in @($InstallDir, $ProgramDataDir)) {
+    $stale = Join-Path $dir 'crashpad_handler.exe'
+    if (Test-Path -LiteralPath $stale) {
+        Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+        Write-Log ("Removed leftover {0}: {1}" -f $stale, (-not (Test-Path -LiteralPath $stale)))
+    }
+}
+
 # ------------------------------
 # Harden the helper BINARIES against tamper (SAR GAP-A / F-06)
 # ------------------------------
@@ -477,7 +486,7 @@ Copy-Item (Join-Path $BinDir "sentry.h") $ProgramDataDir -Force
 # the user) can still write its runtime data: daily_reports\, debugLogs\,
 # Screenshots\, productivity_config.json, current_session/recovery files.
 Write-Log "Hardening helper binary ACLs (Users = read+execute only; no write/delete)..."
-foreach ($bin in @('HelperService.exe','crashpad_handler.exe','libcrypto-3-x64.dll','libssl-3-x64.dll','sentry.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+foreach ($bin in @('HelperService.exe','libcrypto-3-x64.dll','libssl-3-x64.dll','sentry.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
     $binPath = Join-Path $ProgramDataDir $bin
     if (Test-Path -LiteralPath $binPath) {
         $r = & icacls $binPath /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)" 2>&1

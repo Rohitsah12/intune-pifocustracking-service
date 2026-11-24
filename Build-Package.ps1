@@ -15,7 +15,20 @@ param(
     # Skip the IntuneWinAppUtil step. Off by default (we still produce
     # the .intunewin so Intune deploys can use it), but useful when the
     # tool isn't present or you only want the raw folder + zip.
-    [switch]$NoIntune
+    [switch]$NoIntune,
+
+    # Code signing. With -SignCertSha1 (thumbprint of the code-signing
+    # certificate, e.g. on the EV USB token) every exe/dll in the package that
+    # is not already validly signed is signed with signtool, RFC3161
+    # timestamped via -TimestampUrl. A PROD package is refused if any exe/dll
+    # is unsigned: antivirus and Windows 11 Smart App Control block unsigned
+    # binaries at load time (field case: the service died with 1053 because
+    # libcrypto-3-x64.dll and sentry.dll were blocked).
+    [string]$SignCertSha1,
+    [string]$TimestampUrl,
+
+    # Local test builds only: package prod even with unsigned binaries.
+    [switch]$AllowUnsigned
 )
 
 # Build-Package.ps1
@@ -177,13 +190,43 @@ Copy-Item (Join-Path $binOutDir 'HelperService.exe') $stagingRoot
 Copy-Item (Join-Path $binOutDir 'libcrypto-3-x64.dll') $stagingRoot
 Copy-Item (Join-Path $binOutDir 'libssl-3-x64.dll') $stagingRoot
 
-# sentry.dll + crashpad_handler.exe + sentry.h ship from the checked-in
+# sentry.dll + sentry.h ship from the checked-in
 # working folder (they come from the sentry-native prebuilt tarball, not
 # from MSBuild).
-foreach ($f in @('sentry.dll','crashpad_handler.exe','sentry.h','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+foreach ($f in @('sentry.dll','sentry.h','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) {
     $src = Join-Path $PSScriptRoot $f
     if (-not (Test-Path $src)) { throw "Bundled dependency missing: $src" }
     Copy-Item $src $stagingRoot
+}
+
+# --- 2a. Code signing: every exe/dll the package installs -------------------
+# Files that already carry a valid signature (the VC++ runtime is signed by
+# Microsoft) are left alone; re-signing would replace that signature.
+$peFiles = @(Get-ChildItem -LiteralPath $stagingRoot -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+if ($SignCertSha1) {
+    if (-not $TimestampUrl) { throw "-TimestampUrl is required with -SignCertSha1 (the certificate provider's RFC3161 URL)." }
+    $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $signtool) { throw "signtool.exe not found (install the Windows 10/11 SDK)." }
+    foreach ($pe in $peFiles) {
+        if ((Get-AuthenticodeSignature -LiteralPath $pe.FullName).Status -eq 'Valid') { continue }
+        & $signtool.FullName sign /fd sha256 /tr $TimestampUrl /td sha256 /sha1 $SignCertSha1 $pe.FullName
+        if ($LASTEXITCODE -ne 0) { throw "signtool failed on $($pe.Name) (exit $LASTEXITCODE)." }
+        Write-Host "  signed $($pe.Name)"
+    }
+}
+$unsignedPe = @($peFiles | ForEach-Object {
+    $st = (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status
+    if ($st -ne 'Valid') { "$($_.Name)=$st" }
+})
+if ($unsignedPe.Count -gt 0) {
+    $list = $unsignedPe -join ', '
+    if ($cfg.EnvName -eq 'prod' -and -not $AllowUnsigned) {
+        throw "REFUSING TO PACKAGE prod: unsigned binaries ($list). Antivirus and Smart App Control block them. Re-run with -SignCertSha1 <thumbprint> -TimestampUrl <url> (EV token plugged in), or -AllowUnsigned for a local test build only."
+    }
+    Write-Warning "Unsigned binaries in the $($cfg.EnvName) package: $list$(if ($cfg.EnvName -eq 'prod') { ' -- TEST BUILD, DO NOT SHIP' })"
+} else {
+    Write-Host "  every exe/dll in the package is signed (Authenticode Valid)"
 }
 
 # Install / detect / uninstall / env-config
