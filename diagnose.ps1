@@ -95,6 +95,8 @@ function Mask { param($s)
     return ($s.Substring(0,4) + "..." + $s.Substring($s.Length-4) + "  (len=$($s.Length))")
 }
 # Read the last N lines of a JSON-lines log and return parsed objects (best-effort)
+# Events come back in file order. When several daily files are combined, read
+# them OLDEST FIRST, so 'Select-Object -Last 1' really is the newest event.
 function Read-NdjsonTail { param($Path,$Tail=4000)
     $out = New-Object System.Collections.Generic.List[object]
     if (-not (Test-Path $Path)) { return $out }
@@ -889,7 +891,7 @@ if (-not (Test-Path $DebugLogDir)) {
         Check "$svcName log freshness" $fresh ("newest={0}  ({1}h ago)" -f $newest.Name,$ageHrs)
 
         $events = New-Object System.Collections.Generic.List[object]
-        foreach ($f in $files) { foreach ($o in (Read-NdjsonTail $f.FullName 5000)) { $events.Add($o) } }
+        foreach ($f in @($files | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 5000)) { $events.Add($o) } }
 
         $errs = @($events | Where-Object { $_.level -eq "ERROR" -or $_.level -eq "CRASH" })
         Line ("    {0}: parsed {1} events, {2} ERROR/CRASH" -f $svcName,$events.Count,$errs.Count) "DarkGray"
@@ -929,7 +931,7 @@ if (-not (Test-Path $DebugLogDir)) {
     Line "  -- Activity upload status (api -> /agent/ingest/activities) --" "DarkGray"
     $hsFiles = @(Get-ChildItem $DebugLogDir -Filter "*-HelperService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
     $apiEvents = New-Object System.Collections.Generic.List[object]
-    foreach ($f in $hsFiles) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { if ($o.category -eq "api" -or $o.category -eq "api.transport_fail") { $apiEvents.Add($o) } } }
+    foreach ($f in @($hsFiles | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { if ($o.category -eq "api" -or $o.category -eq "api.transport_fail") { $apiEvents.Add($o) } } }
     $uploads = @($apiEvents | Where-Object { $_.endpoint -match $ActivitiesEP -or $_.message -match $ActivitiesEP })
     $transportFails = @($apiEvents | Where-Object { $_.category -eq "api.transport_fail" })
     if ($uploads.Count -gt 0) {
@@ -968,7 +970,7 @@ if (-not (Test-Path $DebugLogDir)) {
     $tokLiveOk = [bool]$Findings.TokenPresent
     $wfTok = @(Get-ChildItem $DebugLogDir -Filter "*-WindowService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
     $wvTok = New-Object System.Collections.Generic.List[object]
-    foreach ($f in $wfTok) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wvTok.Add($o) } }
+    foreach ($f in @($wfTok | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wvTok.Add($o) } }
 
     # (1) identity the agent ACTUALLY resolved at runtime (serial.result: BIOS/EntDMID/MachineGuid/Unknown)
     $serRes = $wvTok | Where-Object { $_.category -eq 'serial.result' } | Select-Object -Last 1
@@ -1345,7 +1347,7 @@ if (Test-Path -LiteralPath $DebugLogDir) {
     $wf = @(Get-ChildItem $DebugLogDir -Filter "*-WindowService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
     if ($wf.Count -gt 0) {
         $wev = New-Object System.Collections.Generic.List[object]
-        foreach ($f in $wf) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wev.Add($o) } }
+        foreach ($f in @($wf | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wev.Add($o) } }
         $rec  = @($wev | Where-Object { $_.category -eq 'lock.reconcile' })
         $seed = @($rec | Where-Object { $_.message -match 'startup seed' })
         $heal = @($rec | Where-Object { $_.message -match 'healing to (unlocked|locked)|self-heal' })
@@ -1366,7 +1368,7 @@ if (Test-Path -LiteralPath $DebugLogDir) {
     $wf2 = @(Get-ChildItem $DebugLogDir -Filter "*-WindowService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
     if ($wf2.Count -gt 0) {
         $wev2 = New-Object System.Collections.Generic.List[object]
-        foreach ($f in $wf2) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wev2.Add($o) } }
+        foreach ($f in @($wf2 | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wev2.Add($o) } }
         $fus = @($wev2 | Where-Object { "$($_.message)" -match 'Fast User Switch|fast-user-switch' })
         $dropUnlock = @($wev2 | Where-Object { "$($_.message)" -match 'dropped/filtered UNLOCK|stuck-Inactive incident' })
         if ($fus.Count -gt 0) { $Findings.IsSharedPC = $true; Check "Fast-user-switch activity" "WARN" ("{0} FUS event(s) -- SHARED PC; FUS is the stuck-lock trigger" -f $fus.Count) }
@@ -1530,6 +1532,147 @@ if ($RelSvcExe -and (Test-Path -LiteralPath $RelSvcExe)) {
     } catch { Check "Service binary signature" "INFO" $_.Exception.Message }
 }
 
+#============================================================================ 7g
+Section "1.3.1 RELEASE VERIFICATION -- KEY REPLACE + INGEST BACKOFF + STANDBY WATCHDOG + SOCKET TOKEN"
+# What the 1.3.1 agent changed that can be seen on a device (READ-ONLY):
+#   * A 401 on /agent/state no longer pauses the device forever.
+#       "Invalid device token" (device reassigned, key revoked) -> the service
+#       fetches a fresh machine-key and carries on [token.replace, state.rekey];
+#       the helper picks the new key up [token.reload].
+#       "Device is no longer assigned" -> the service pauses tracking and keeps
+#       polling; it resumes by itself once IT assigns the device
+#       [state.apply "401 -> tracking paused", data.reason = unassigned].
+#   * Ingest 5xx -> the helper backs off 2..30 min and KEEPS the rows [activities.backoff].
+#   * The main-loop stall watchdog ignores sleep/standby [watchdog.suspend];
+#     a real stall still restarts the service [watchdog.stall].
+#   * The push socket uses the registry token when the helper has not handed
+#     one over yet [websocket.token_registry].
+#   * crashpad_handler.exe is no longer shipped; install.ps1 1.3.1 deletes it.
+$ExpectedSvcVer131 = [version]"1.3.1"
+
+function Get-EventTimeUtc { param($e)
+    # Windows PowerShell 5.1 keeps 'ts' as a string; PowerShell 7 turns it into a DateTime.
+    try {
+        if ($e.ts -is [datetime]) { return $e.ts.ToUniversalTime() }
+        return [datetime]::Parse([string]$e.ts, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+    } catch { return [datetime]::MinValue }
+}
+function Get-AgentEvents { param([string]$Svc)
+    $list = New-Object System.Collections.Generic.List[object]
+    $fs = @(Get-ChildItem $DebugLogDir -Filter "*-$Svc.json" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 2 | Sort-Object LastWriteTime)
+    foreach ($f in $fs) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $list.Add($o) } }
+    return ,$list
+}
+
+# -- (1) versions: service >= 1.3.1, helper on the same build ------------------
+if ($svcVer) {
+    if ($svcVer -ge $ExpectedSvcVer131) { Check "Service version >= 1.3.1" "PASS" ("{0}" -f $svcVer) }
+    else {
+        $Findings.SvcBelow131 = $true
+        Check "Service version >= 1.3.1" "WARN" ("{0} < 1.3.1 -- after a device reassign or a revoked key this build pauses the device until it is reinstalled. Redeploy 1.3.1." -f $svcVer)
+    }
+} else { Check "Service version >= 1.3.1" "INFO" "service FileVersion not readable" }
+if ($Findings.HelperExe) {
+    $hlpVer = $null
+    try { $hlpVer = Convert-ToVersionOrNull ((Get-Item -LiteralPath $HelperExe).VersionInfo.FileVersion) } catch {}
+    if ($hlpVer -and $svcVer) {
+        if ($hlpVer -eq $svcVer) { Check "Helper on the same build as the service" "PASS" ("{0}" -f $hlpVer) }
+        else { Check "Helper on the same build as the service" "WARN" ("HelperService {0} vs WindowService {1} -- partial update (a file was locked or restored during install). Reinstall." -f $hlpVer,$svcVer) }
+    }
+}
+
+# -- (2) crashpad_handler.exe (no longer shipped since 1.3.1) ------------------
+$cpDirs = @($AgentDir, $HelperDir)
+if ($RelSvcExe) { $cpDirs += (Split-Path -Parent $RelSvcExe) }
+$cpLeft = @($cpDirs | Select-Object -Unique | ForEach-Object { Join-Path $_ 'crashpad_handler.exe' } | Where-Object { Test-Path -LiteralPath $_ })
+if ($cpLeft.Count -eq 0) { Check "crashpad_handler.exe" "PASS" "not present (1.3.1 no longer ships it)" }
+elseif ($svcVer -and $svcVer -ge $ExpectedSvcVer131) { Check "crashpad_handler.exe" "INFO" ("leftover from an older build: {0} -- harmless; the 1.3.1 install.ps1 removes it on its next run" -f ($cpLeft -join ', ')) }
+else { Check "crashpad_handler.exe" "INFO" ("present ({0}) -- shipped by builds before 1.3.1" -f ($cpLeft -join ', ')) }
+
+# -- (3) HelperService signature (a 1.3.1 prod package signs every exe/dll) ---
+if ($Findings.HelperExe) {
+    try {
+        $hsg = Get-AuthenticodeSignature -FilePath $HelperExe -ErrorAction Stop
+        $hsubj = if ($hsg.SignerCertificate) { $hsg.SignerCertificate.Subject } else { "<none>" }
+        $hcn = ""; if ($hsubj -match 'CN=("?)([^,"]+)\1') { $hcn = $matches[2].Trim() }
+        if     ($hsg.Status -eq 'Valid' -and $hcn -match 'PHYSICSWALLAH') { Check "Helper binary signature" "PASS" ("Valid | {0}" -f $hcn) }
+        elseif ($hsg.Status -eq 'Valid')     { Check "Helper binary signature" "WARN" ("Valid but signer='{0}' (expected 'PHYSICSWALLAH LIMITED')" -f $hcn) }
+        elseif ($hsg.Status -eq 'NotSigned') { Check "Helper binary signature" "WARN" "NOT SIGNED - not an official PhysicsWallah build (stage/test builds are unsigned)" }
+        else   { Check "Helper binary signature" "WARN" ("{0} | {1}" -f $hsg.Status,$hsubj) }
+    } catch { Check "Helper binary signature" "INFO" $_.Exception.Message }
+}
+
+# -- (4) 1.3.1 self-repair events in the agent logs ----------------------------
+if (-not (Test-Path -LiteralPath $DebugLogDir)) {
+    Check "1.3.1 agent events" "INFO" "$DebugLogDir missing - nothing to read"
+} else {
+    $w131 = Get-AgentEvents 'WindowService'
+    $h131 = Get-AgentEvents 'HelperService'
+
+    # Device key rejected (401) -> tracking paused by the service
+    $authPause = $w131 | Where-Object { $_.category -eq 'state.apply' -and "$($_.message)" -match '401 -> tracking paused' } | Select-Object -Last 1
+    $rekeyOk   = @($w131 | Where-Object { $_.category -eq 'token.replace' -or ($_.category -eq 'state.rekey' -and $_.level -eq 'INFO') })
+    $rekeyFail = @($w131 | Where-Object { $_.category -eq 'state.rekey' -and $_.level -ne 'INFO' })
+    $lastOkUtc = if ($rekeyOk.Count -gt 0) { Get-EventTimeUtc $rekeyOk[-1] } else { [datetime]::MinValue }
+    if ($authPause) {
+        $reason = "$($authPause.data.reason)"
+        $recovered = ($lastOkUtc -gt (Get-EventTimeUtc $authPause)) -or -not $Findings.Paused
+        $what = switch ($reason) {
+            'unassigned'    { 'the device is not assigned to anyone in the admin panel; the agent keeps polling and resumes by itself once IT assigns it' }
+            'invalid-token' { "the device key was rejected (reassigned or revoked); the agent replaces it by itself, next attempt in $($authPause.data.nextKeyAttemptInMin) min" }
+            'missing-auth'  { 'the agent sent no device key at all (see Token provisioning in section 7)' }
+            default         { "the backend rejected the device key; next replacement attempt in $($authPause.data.nextKeyAttemptInMin) min" }
+        }
+        if ($recovered) {
+            Check "Device key rejected (401)" "INFO" ("last @ {0}, reason={1} -- HISTORICAL, tracking is on again" -f $authPause.ts,$reason)
+        } else {
+            $Findings.AuthPausedReason = $reason
+            $Findings.AuthPausedDetail = $what
+            Check "Device key rejected (401)" "FAIL" ("@ {0}, reason={1} -> tracking PAUSED by the agent: {2}" -f $authPause.ts,$reason,$what)
+        }
+    } else {
+        Check "Device key rejected (401)" "PASS" "no '401 -> tracking paused' in recent WindowService logs"
+    }
+    if ($rekeyOk.Count -gt 0) {
+        Check "Rejected key replaced (token.replace / state.rekey)" "INFO" ("{0} time(s); last @ {1}" -f $rekeyOk.Count,$rekeyOk[-1].ts)
+    }
+    if ($rekeyFail.Count -gt 0) {
+        $rf = $rekeyFail[-1]
+        $st = if ((Get-EventTimeUtc $rf) -gt $lastOkUtc) { "WARN" } else { "INFO" }
+        Check "Key replacement failed (state.rekey)" $st ("{0} time(s); last @ {1}: reason={2} error={3}" -f $rekeyFail.Count,$rf.ts,$rf.data.reason,$rf.data.error)
+    }
+    $reload = @($h131 | Where-Object { $_.category -eq 'token.reload' })
+    if ($reload.Count -gt 0) { Check "Helper picked up the new key (token.reload)" "INFO" ("{0} time(s); last @ {1}" -f $reload.Count,$reload[-1].ts) }
+
+    # Ingest backoff on server errors (rows are kept and re-sent)
+    $bo = @($h131 | Where-Object { $_.category -eq 'activities.backoff' })
+    if ($bo.Count -gt 0) {
+        $lb = $bo[-1]
+        $ageMin = ((Get-Date).ToUniversalTime() - (Get-EventTimeUtc $lb)).TotalMinutes
+        if ($ageMin -le 60) {
+            $Findings.IngestBackoffRecent = $true
+            Check "Ingest backoff (activities.backoff)" "WARN" ("{0} in recent logs; last @ {1}: HTTP {2}, retry in {3}s, streak {4} -- rows are kept and re-sent once the server recovers" -f $bo.Count,$lb.ts,$lb.data.httpStatus,$lb.data.retryInSec,$lb.data.failStreak)
+        } else {
+            Check "Ingest backoff (activities.backoff)" "INFO" ("{0} in recent logs; last @ {1} (HTTP {2}) -- HISTORICAL" -f $bo.Count,$lb.ts,$lb.data.httpStatus)
+        }
+    } else {
+        Check "Ingest backoff (activities.backoff)" "PASS" "none in recent HelperService logs"
+    }
+
+    # Stall watchdog: standby is ignored, a real stall restarts the service
+    $susp  = @($w131 | Where-Object { $_.category -eq 'watchdog.suspend' })
+    $stall = @($w131 | Where-Object { $_.category -eq 'watchdog.stall' })
+    if ($susp.Count -gt 0) { Check "Standby ignored by the stall watchdog" "PASS" ("{0} sleep/standby wake(s) without a restart; last @ {1}" -f $susp.Count,$susp[-1].ts) }
+    if ($stall.Count -gt 0) { Check "Main-loop stall restarts (watchdog.stall)" "WARN" ("{0} in recent logs; last @ {1} -- the service restarted itself; collect $DebugLogDir if this repeats" -f $stall.Count,$stall[-1].ts) }
+    else { Check "Main-loop stall restarts (watchdog.stall)" "PASS" "none in recent WindowService logs" }
+
+    # Push socket started with the registry token
+    $sockReg = @($w131 | Where-Object { $_.category -eq 'websocket.token_registry' })
+    if ($sockReg.Count -gt 0) { Check "Push socket token from the registry" "INFO" ("{0} time(s); last @ {1} (service restarted on its own; it did not wait for the helper)" -f $sockReg.Count,$sockReg[-1].ts) }
+}
+
 #============================================================================ 8
 Section "8. ROOT-CAUSE VERDICT"
 $verdict = New-Object System.Collections.Generic.List[string]
@@ -1615,16 +1758,32 @@ elseif (-not $Findings.TokenPresent) {
     }
 }
 elseif ($Findings.Paused) {
-    $verdict.Add("TRACKING IS PAUSED: $HklmRoot\TrackingEnabled=0 and/or the $PauseEvent event is signaled. No data is collected until tracking is resumed from the app.")
+    if ($Findings.AuthPausedReason -eq 'unassigned') {
+        $verdict.Add("DEVICE NOT ASSIGNED -> TRACKING PAUSED BY THE AGENT: /agent/state answered 401 'Device is no longer assigned', so the 1.3.1 service paused tracking (see '1.3.1 RELEASE VERIFICATION'). Nothing is wrong on the device. FIX: assign this device to its user in the admin panel. The agent keeps polling, gets a fresh key and turns tracking back on by itself (no reinstall, no reboot).")
+    } elseif ($Findings.AuthPausedReason) {
+        $verdict.Add("DEVICE KEY REJECTED -> TRACKING PAUSED BY THE AGENT: /agent/state answered 401 (reason=$($Findings.AuthPausedReason)): $($Findings.AuthPausedDetail). FIX: nothing on the device. If it is still paused after 2 hours, check this device's assignment in the admin panel and escalate to the backend with its serial.")
+    } else {
+        $verdict.Add("TRACKING IS PAUSED: $HklmRoot\TrackingEnabled=0 and/or the $PauseEvent event is signaled. No data is collected while paused. The pause comes from the server: an admin pause (admin panel; never resumes by itself) or, on a personal device, a self-pause that the server resumes at 06:00 org time the next day. FIX: resume from the admin panel (company device) or from the PiFocus app (personal device).")
+    }
 }
 elseif (-not $Findings.BackendReachable) {
     $verdict.Add("BACKEND UNREACHABLE RIGHT NOW: this device cannot reach https://$BackendHost (DNS/firewall/proxy). Note the service uses WinHTTP, whose proxy is separate from the browser - see section 6. Data is collected locally but cannot upload -> 0 hrs.")
 }
 elseif ($Findings.AuthRejected) {
-    $verdict.Add("AUTH REJECTED: the last activities upload returned HTTP $($Findings.LastUploadCode) (token invalid/expired). FIX: have the user re-login in the PiFocus app to refresh the token.")
+    $authMsg = "AUTH REJECTED: the last activities upload returned HTTP $($Findings.LastUploadCode) (device key invalid or revoked)."
+    if ($Findings.SvcBelow131) {
+        $authMsg += " This service is older than 1.3.1, which never replaces a rejected key. FIX: redeploy 1.3.1 (Intune package or desktop app)."
+    } elseif ($Findings.AgentExe -and $Findings.IntuneEnrolled -and -not $Findings.ElectronAppInstalled) {
+        $authMsg += " A company device has no app login: the 1.3.1 service replaces a rejected key by itself (token.replace in the WindowService log, token.reload in the HelperService log; attempts back off from 5 to 120 min). FIX: if it persists, check this device's assignment in the admin panel, then escalate to the backend with its serial."
+    } else {
+        $authMsg += " The 1.3.1 agent replaces a rejected key by itself. FIX: if it persists, check this device's assignment in the admin panel and have the user sign in again in the PiFocus app."
+    }
+    $verdict.Add($authMsg)
 }
 elseif ($Findings.BackendError) {
-    $verdict.Add("BACKEND ERROR: the last activities upload returned HTTP $($Findings.LastUploadCode) (5xx). Local capture + auth look fine - escalate to the backend team with this device's serial and the timestamp.")
+    $beMsg = "BACKEND ERROR: the last activities upload returned HTTP $($Findings.LastUploadCode) (5xx). Local capture + auth look fine - escalate to the backend team with this device's serial and the timestamp."
+    if (-not $Findings.SvcBelow131) { $beMsg += " The 1.3.1 helper backs off (2 to 30 min) and keeps the rows, so nothing is lost; they upload once the server recovers." }
+    $verdict.Add($beMsg)
 }
 elseif ($luc -ge 200 -and $luc -lt 300) {
     if ($Findings.InactiveOnly) {
@@ -1670,9 +1829,11 @@ if ($Findings.StaleBinaryOnDevice) {
 # Always-relevant warning: wmic gone on Win11 24H2+ means the Electron app
 # cannot read the BIOS serial. Even when everything else is fine, this can
 # cause the backend to drop / misattribute this device's uploads.
-if ($Findings.WmicMissing) {
+# Desktop app 1.3.1+ reads the serial without wmic (and takes it from the agent
+# over the pipe first), so the warning only applies to older apps.
+if ($Findings.WmicMissing -and -not ($appVer -and $appVer -ge [version]"1.3.1")) {
     Line ""
-    Line (">>> ALSO: wmic.exe is missing on this Windows build (24H2+ removes it). The PiFocus desktop app uses 'wmic bios get serialnumber' to identify this device - it fails silently and the device may upload without a serial, which the backend can drop. Code fix: replace the wmic call with PowerShell '(Get-CimInstance Win32_BIOS).SerialNumber'.") "Yellow"
+    Line (">>> ALSO: wmic.exe is missing on this Windows build (24H2+ removes it). PiFocus desktop apps before 1.3.1 use 'wmic bios get serialnumber' to identify this device - it fails silently and the device may upload without a serial, which the backend can drop. FIX: update the desktop app to 1.3.1, which reads the serial without wmic.") "Yellow"
 }
 if ($Findings.AsarLoadFail -and $Findings.TokenPresent) {
     Line ""
@@ -1690,6 +1851,10 @@ if ($Findings.ElectronCrashes) {
 if ($Findings.SvcVersionOld -or $Findings.LockFixMissing) {
     Line ""
     Line (">>> ALSO: OLD SERVICE BUILD (< 1.0.8). This device is missing the stuck-Inactive LOCK-STATE fix and the F-01/F-02/F-03/F-09 security remediations (see the '1.0.8 RELEASE VERIFICATION' section: version/marker below 1.0.8). Redeploy 1.0.8 (Intune package) or 1.1.8 (Electron app). Until then users can show Inactive while actually working.") "Yellow"
+}
+if ($Findings.SvcBelow131 -and -not $Findings.SvcVersionOld) {
+    Line ""
+    Line (">>> ALSO: SERVICE OLDER THAN 1.3.1. After a device reassign or a revoked key this build pauses the device until it is reinstalled; it can also crash on every service stop, restart itself after long standby, and send activity rows across IST midnight. Redeploy 1.3.1 (Intune package or desktop app).") "Yellow"
 }
 if ($Findings.LockReportedLocked) {
     Line ""
