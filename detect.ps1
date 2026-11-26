@@ -1,4 +1,4 @@
-# PiFocus Agent - Intune Detection Script (v1.0.6, PROD)
+# PiFocus Agent - Intune Detection Script (PROD defaults)
 # ===========================================================================
 # Exit 0 => Intune considers the app INSTALLED (correct version present).
 # Exit 1 (or any output when checking custom) => Intune considers it MISSING.
@@ -26,9 +26,12 @@
 # The three values below are the PROD defaults. Build-Package.ps1 rewrites
 # them in the staged copy from Env-Config.ps1 ($TargetVersion from
 # version.txt), so a stage package checks the stage install dir and service.
+# Upload the STAGED copy (_package_<version>_<env>\detect.ps1) as the Intune
+# detection script. Set-PiFocusVersion.ps1 keeps $TargetVersion here equal to
+# version.txt, so this file is also correct for prod.
 # ===========================================================================
 
-$TargetVersion = '1.0.6'
+$TargetVersion = '1.3.1'
 $InstallDir    = 'C:\Program Files\PiFocus\Agent'
 $ServiceName   = 'PiFocusWindowService'
 $ServiceExe    = Join-Path $InstallDir 'WindowService.exe'

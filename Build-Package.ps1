@@ -424,6 +424,7 @@ Write-Host "  Raw staging folder : $stagingRoot"
 if ($zipPath)          { Write-Host "  Shareable ZIP      : $zipPath  <-- send this to testers" }
 if ($intuneOut)        { Write-Host "  Intune package     : $intuneOut  <-- upload THIS to Intune (tool's original filename)" }
 if ($intuneOutRenamed) { Write-Host "  Intune (versioned) : $intuneOutRenamed  (archival copy with version + env in name)" }
+Write-Host "  Detection script   : $(Join-Path $stagingRoot 'detect.ps1')  <-- set THIS as the app's detection rule in Intune (checks $version, $($cfg.ServiceName))"
 Write-Host ""
 Write-Host "  VERDICT -- what is inside the package:"
 Write-Host ("    HelperService.exe  mtime={0:yyyy-MM-dd HH:mm:ss}  size={1}  markers OK: {2}" -f $stagedHsInfo.LastWriteTime, $stagedHsInfo.Length, $stagedHsFresh)

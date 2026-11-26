@@ -8,6 +8,7 @@
   the same version into every file that carries it:
 
     version.txt                          Intune package + Electron packaging
+    detect.ps1 ($TargetVersion)          Intune detection script (prod default)
     WindowService\Version.h              WindowService.exe FileVersion / agentVersion
     HelperService\Version.h              HelperService.exe FileVersion / agentVersion
     package.json                         Electron app
@@ -101,11 +102,17 @@ function Get-FirstGroup([string]$Text, [string]$Pattern) {
 }
 $pkgRead  = '(?m)(^  "version":\s*")([^"]*)"'
 $lockRead = '("name":\s*"pi-focus-business-app",\s*\r?\n\s*"version":\s*")([^"]*)"'
+# detect.ps1: the one "$TargetVersion = '<v>'" line (Build-Package.ps1 also stamps the staged copy).
+$detectPattern = "(?m)(^\`$TargetVersion\s*=\s*')[^']*(')"
+$detectRead    = "(?m)(^\`$TargetVersion\s*=\s*')([^']*)'"
 
 $targets = @(
     @{ Name = 'version.txt (Intune + Electron packaging)'; Path = (Join-Path $PSScriptRoot 'version.txt');
        Get = { param($t) $t.Trim() };
        Set = { param($t, $v, $w) $v } },
+    @{ Name = 'detect.ps1 (Intune detection)'; Path = (Join-Path $PSScriptRoot 'detect.ps1');
+       Get = { param($t) Get-FirstGroup $t $detectRead };
+       Set = { param($t, $v, $w) Set-Match $t $detectPattern $v 1 $w } },
     @{ Name = 'WindowService\Version.h'; Path = (Join-Path $SolutionDir 'WindowService\Version.h');
        Get = { param($t) Get-HeaderVersion $t 'WINDOW' };
        Set = { param($t, $v, $w) Set-HeaderVersion $t 'WINDOW' $v $w } },
