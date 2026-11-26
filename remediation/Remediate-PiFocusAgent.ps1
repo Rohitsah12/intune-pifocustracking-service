@@ -14,7 +14,8 @@
       2. StartMode -> Auto (what install.ps1 sets).
       3. Re-arms SCM recovery exactly as install.ps1 does
          (reset= 86400 actions= restart/5000/restart/10000/restart/30000) and
-         adds failureflag 1, so an error stop is restarted too.
+         adds failureflag 1, so an error stop is restarted too (install.ps1
+         sets the flag itself only since 1.3.0).
       4. Waits out a Start/Stop Pending state; kills the process if it is hung.
       5. Starts the service if it is not Running. Kills any leftover
          WindowService.exe first (a start that timed out, event 7009, can leave
@@ -163,6 +164,10 @@ function Get-ConsoleUser {
 }
 
 function Get-OurHelper($Agent, [int]$SessionId = -1) {
+    # Callers wrap the result in @(): Windows PowerShell 5.1 unrolls a one-item
+    # result into a bare CimInstance whose .Count is empty, so ONE running
+    # helper (the normal case) used to read as "no helper" and the service was
+    # restarted on every run.
     # Path match only: production and staging both ship a HelperService.exe.
     # Win32_Process, not Get-Process: Process.Path is empty for 64-bit processes
     # when PowerShell runs as 32-bit, which is how IME runs install.ps1 (its
@@ -183,7 +188,7 @@ function Get-HelperProblem($Agent) {
     if (-not $proc -or ((Get-Date) - $proc.StartTime).TotalMinutes -lt $HelperGraceMinutes) { return $null }
     $cu = Get-ConsoleUser
     if (-not $cu -or $cu.SessionMins -lt $HelperGraceMinutes) { return $null }
-    if ((Get-OurHelper -Agent $Agent -SessionId $cu.SessionId).Count -gt 0) { return $null }
+    if (@(Get-OurHelper -Agent $Agent -SessionId $cu.SessionId).Count -gt 0) { return $null }
     return "no HelperService.exe in $($cu.User) session $($cu.SessionId) (service main loop wedged)"
 }
 
@@ -309,7 +314,7 @@ function Repair-Agent($Agent) {
         Write-Log "Before: state=$($svc.State) startMode=$($svc.StartMode) exitCode=$($svc.ExitCode) pid=$($svc.ProcessId)"
         $logAge = Get-ServiceLogAgeHours $Agent
         if ($null -ne $logAge) { Write-Log "Newest WindowService log is ${logAge}h old" }
-        $orphans = Get-OurHelper -Agent $Agent
+        $orphans = @(Get-OurHelper -Agent $Agent)
         if ($orphans.Count -gt 0) {
             Write-Log ('Helper running: ' + (($orphans | ForEach-Object { "pid $($_.ProcessId) session $($_.SessionId)" }) -join ', '))
         }
@@ -320,7 +325,7 @@ function Repair-Agent($Agent) {
             $summary.Add("startMode $($svc.StartMode) -> Auto")
         }
 
-        # 2. Recovery: install.ps1's actions, plus the flag install.ps1 never sets.
+        # 2. Recovery: install.ps1's actions, plus the flag (install.ps1 sets it only since 1.3.0).
         $rec = Get-RecoveryState $Agent
         if (-not $rec.ActionsOk) {
             [void](Invoke-Sc failure $Agent.ServiceName 'reset=' $RecoveryResetSec 'actions=' $RecoveryActions)
@@ -379,7 +384,7 @@ function Repair-Agent($Agent) {
                 $h = @()
                 $deadline = (Get-Date).AddSeconds(120)
                 do {
-                    $h = Get-OurHelper -Agent $Agent -SessionId $cu.SessionId
+                    $h = @(Get-OurHelper -Agent $Agent -SessionId $cu.SessionId)
                     if ($h.Count -gt 0) { break }
                     Start-Sleep -Seconds 5
                 } while ((Get-Date) -lt $deadline)

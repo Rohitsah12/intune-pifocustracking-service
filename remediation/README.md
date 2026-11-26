@@ -20,8 +20,9 @@ active / inactive**. This pair closes that gap.
 ## What it checks / fixes
 1. **StartMode → Auto** (what `install.ps1` sets).
 2. **SCM recovery re-armed** to exactly `install.ps1`'s policy — `reset= 86400
-   actions= restart/5000/restart/10000/restart/30000` — **plus `failureflag 1`**, which
-   `install.ps1` never sets, so an *error* stop (not just a crash) is also restarted.
+   actions= restart/5000/restart/10000/restart/30000` — **plus `failureflag 1`**, so an
+   *error* stop (not just a crash) is also restarted. `install.ps1` sets the flag itself
+   since 1.3.0; devices installed by older packages only get it from this remediation.
 3. **Service not Running** → starts it (kills a leftover `WindowService.exe` holding the
    pipe first; retries once).
 4. **Service Running but wedged** → if the console user has had no `HelperService.exe` for
@@ -50,9 +51,12 @@ Each run appends to `C:\ProgramData\PiFocus\Logs\Remediation.log` (next to `Inst
 `…\PiFocusStage\Logs\` for stage), rotated at 1 MB. Detection output also shows in the
 Intune remediation report per device.
 
-## Follow-up worth doing at the source
-`install.ps1` arms the restart *actions* (line ~586) but never sets
-`FailureActionsOnNonCrashFailures`, so every fresh install relies on this remediation to set
-the flag on its first run. Adding `cmd.exe /c "sc failureflag $ServiceName 1"` right after
-the `sc failure …` line would close that at install time (needs a package rebuild + version
-bump to ship). The remediation covers it fleet-wide in the meantime.
+## Agent 1.3.1
+The pair works unchanged with the 1.3.1 agent; there is no need to re-upload it for 1.3.1.
+- `install.ps1` sets `failureflag 1` itself since 1.3.0, so the flag check only fires on
+  devices installed by older packages (or where something cleared it).
+- The 1.3.1 service exits on a real main-loop stall so that SCM restarts it, and it ignores
+  sleep/standby. The restart actions this pair keeps armed are what bring it back.
+- A device the backend reports as unassigned (401) keeps its service and helper running
+  with tracking paused. The pair leaves it alone, which is correct: assigning the device in
+  the admin panel resumes it. `diagnose.ps1` explains that state.

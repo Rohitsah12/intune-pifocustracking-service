@@ -26,10 +26,13 @@
          booked as None / Windows Locked -> the user shows 0% active.
 
       2. SCM recovery is fully armed: restart actions present AND
-         FailureActionsOnNonCrashFailures = 1. install.ps1 sets the actions but
-         never the flag, so when the worker thread dies on an exception and
-         reports SERVICE_STOPPED with an error code (main.cpp ~3100), Windows
-         does NOT restart it. An install.ps1 run that aborts after
+         FailureActionsOnNonCrashFailures = 1. install.ps1 sets both since
+         1.3.0; packages before that set the actions but never the flag, so
+         when the worker thread dies on an exception and reports
+         SERVICE_STOPPED with an error code (main.cpp ~3100), Windows does NOT
+         restart it. The 1.3.1 stall watchdog also relies on the restart
+         actions (it exits the service on a real main-loop stall). An
+         install.ps1 run that aborts after
          "sc config start= disabled" also leaves the service disabled with
          recovery cleared.
 
@@ -156,6 +159,10 @@ function Get-ConsoleUser {
 }
 
 function Get-OurHelper($Agent, [int]$SessionId = -1) {
+    # Callers wrap the result in @(): Windows PowerShell 5.1 unrolls a one-item
+    # result into a bare CimInstance whose .Count is empty, so ONE running
+    # helper (the normal case) used to read as "no helper" and the service was
+    # restarted on every run.
     # Path match only: production and staging both ship a HelperService.exe.
     # Win32_Process, not Get-Process: Process.Path is empty for 64-bit processes
     # when PowerShell runs as 32-bit, which is how IME runs install.ps1 (its
@@ -176,7 +183,7 @@ function Get-HelperProblem($Agent) {
     if (-not $proc -or ((Get-Date) - $proc.StartTime).TotalMinutes -lt $HelperGraceMinutes) { return $null }
     $cu = Get-ConsoleUser
     if (-not $cu -or $cu.SessionMins -lt $HelperGraceMinutes) { return $null }
-    if ((Get-OurHelper -Agent $Agent -SessionId $cu.SessionId).Count -gt 0) { return $null }
+    if (@(Get-OurHelper -Agent $Agent -SessionId $cu.SessionId).Count -gt 0) { return $null }
     return "no HelperService.exe in $($cu.User) session $($cu.SessionId) (service main loop wedged)"
 }
 
@@ -209,7 +216,7 @@ function Test-Agent($Agent) {
         $issues.Add("state=$($svc.State) exitCode=$($svc.ExitCode)")
         $logAge = Get-ServiceLogAgeHours $Agent
         if ($null -ne $logAge) { $notes.Add("newest service log ${logAge}h old") }
-        $orphans = Get-OurHelper -Agent $Agent
+        $orphans = @(Get-OurHelper -Agent $Agent)
         if ($orphans.Count -gt 0) {
             $notes.Add("helper pid $($orphans[0].ProcessId) running without the service (user recorded as idle)")
         }
@@ -225,7 +232,7 @@ function Test-Agent($Agent) {
     if ($svc.State -eq 'Running' -and $svc.ProcessId) {
         $proc = Get-Process -Id $svc.ProcessId -ErrorAction SilentlyContinue
         if ($proc) { $notes.Add(('service pid {0} up {1:N1}h' -f $svc.ProcessId, ((Get-Date) - $proc.StartTime).TotalHours)) }
-        $helpers = Get-OurHelper -Agent $Agent
+        $helpers = @(Get-OurHelper -Agent $Agent)
         if ($helpers.Count -gt 0) { $notes.Add("helper pid $($helpers[0].ProcessId) session $($helpers[0].SessionId)") }
     }
     return $result
