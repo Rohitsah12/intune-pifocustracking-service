@@ -298,7 +298,9 @@ Set-StagedVersion -File $stagedDetect `
     -NewLine ("`$ServiceName   = '" + $cfg.ServiceName + "'") `
     -What ("ServiceName=" + $cfg.ServiceName)
 $stampedDetect = Get-Content $stagedDetect -Raw
-foreach ($expect in @("'" + $cfg.InstallDir + "'", "'" + $cfg.ServiceName + "'")) {
+# Parentheses matter: ',' binds tighter than '+', so without them the two
+# values merged into one string and this check could never pass.
+foreach ($expect in @(("'" + $cfg.InstallDir + "'"), ("'" + $cfg.ServiceName + "'"))) {
     if ($stampedDetect -notmatch [regex]::Escape($expect)) {
         throw "detect.ps1 env stamp verification failed (expected $expect)"
     }
