@@ -31,7 +31,7 @@
 # version.txt, so this file is also correct for prod.
 # ===========================================================================
 
-$TargetVersion = '1.4.2'
+$TargetVersion = '1.4.3'
 $InstallDir    = 'C:\Program Files\PiFocus\Agent'
 $ServiceName   = 'PiFocusWindowService'
 $ServiceExe    = Join-Path $InstallDir 'WindowService.exe'
