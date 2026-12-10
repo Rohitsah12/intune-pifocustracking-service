@@ -1,2086 +1,2383 @@
 <#
 ==============================================================================
- PiFocus Agent - One-Shot Diagnostics  (READ-ONLY, STANDALONE, PROD-ONLY)
+ PiFocus Agent - diagnose.ps1   (one file, no parameters needed)
 ==============================================================================
- Zero dependencies. Zero parameters. Just download this ONE file and run.
- Every path/name below is hardcoded to production. Works identically for
- both install topologies:
-   - Intune install     (C:\Program Files\PiFocus\Agent + Windows service)
-   - Electron desktop   (%LOCALAPPDATA%\Programs\pi-focus-business-app)
- If a section's paths do not exist on the device, that section shows INFO
- and moves on -- no crash, no missing-dependency error.
+ Finds out, in ONE run, why a device does not send PiFocus activity data.
 
- Run as: ADMIN PowerShell, while the AFFECTED USER is logged in.
-   Right-click PowerShell -> "Run as administrator", then:
+ It does not look for known incidents one by one. It:
+   1. COLLECTS everything about the agent: files (versions, hashes, signatures,
+      DLL imports), the Windows service, processes, registry, the named pipe,
+      EVERY Windows event log entry that mentions PiFocus, the agent's own logs,
+      the install / Intune / desktop-app logs, crash reports, security policies
+      (App Control, AppLocker, Smart App Control, antivirus, firewall), the
+      network path to the backend, and the backend's own answer for this device.
+   2. CHECKS the data path step by step:
+        1 installed  2 allowed to run  3 service running  4 service working
+        5 helper running for the signed-in user  6 device key  7 tracking on
+        8 activity captured  9 network to the backend  10 uploads accepted
+   3. EXPLAINS the first broken step: what is wrong, why (every Windows,
+      network and HTTP error code is decoded by Windows itself), since when,
+      what changed on the device just before, and how to fix it. Every other
+      problem it found is listed after that, each with its reason.
+
+ Run as administrator (Intune can run it as SYSTEM):
      powershell -ExecutionPolicy Bypass -File .\diagnose.ps1
+ Covers prod and stage installs (both, when both are present).
 
- What it answers: "Why is no activity data reaching the backend (0 hrs)?"
- It walks the whole data path and prints a single ROOT-CAUSE verdict.
-
- It modifies NOTHING. It only reads files, registry, services, event log.
+ Writes C:\pifocus\PiFocusDiag.logs (the report) and PiFocusDiag.zip (the
+ evidence it read, with activity contents and keys removed), and uploads the
+ report to the PiFocus backend. It changes nothing else on the device: it
+ only reads, and it test-loads the PiFocus files without running them.
 ==============================================================================
 #>
+param(
+    [int]$Days = 14,        # how far back to read event logs and agent logs
+    [switch]$NoUpload,      # do not upload the report to the backend
+    [switch]$NoZip          # do not write PiFocusDiag.zip
+)
 
-#------------------------------------------------------------------- constants
-# Hardcoded PROD values. If you ever need to diagnose staging, this is the
-# wrong tool -- staging has its own suffix ("Stage") on every path/service
-# name and this script won't find any of it. That is intentional: the
-# 99% case is "prod device, something is wrong, tell me why", and every
-# extra param (or Env-Config.ps1 dependency) has burned us in the field
-# when the recipient's Downloads folder didn't have the sibling file.
-$AgentDir     = 'C:\Program Files\PiFocus\Agent'
-$AgentExe     = Join-Path $AgentDir "WindowService.exe"
-$VersionFile  = Join-Path $AgentDir "version.txt"
-$HelperDir    = 'C:\ProgramData\PiFocus'
-$HelperExe    = Join-Path $HelperDir "HelperService.exe"
-$InstallLog   = 'C:\ProgramData\PiFocus\Logs\Install.log'
-$DebugLogDir  = 'C:\ProgramData\ProgramMonitor\debugLogs'
-$ReportsDir   = 'C:\ProgramData\ProgramMonitor\daily_reports'
-$SentryDir    = 'C:\ProgramData\PiFocus\Agent\sentry\windowservice'
-$ServiceName  = 'PiFocusWindowService'
-$BackendHost  = 'api.penpencil.co'
-# Where the diagnostic uploads ITS OWN report. Kept on STAGE deliberately so
-# diagnostic reports land in the stage backend (the §6 connectivity probe still
-# targets $BackendHost = PROD, i.e. where the AGENT actually sends its data --
-# do NOT point the probe at stage or a prod device can read as "unreachable").
-$DiagUploadHost = 'stage-api.penpencil.co'
-$ActivitiesEP = "ingest/activities"
-$HklmRoot     = 'HKLM:\SOFTWARE\PiFocus'
-$HkcuHelper   = 'Software\PiFocus\Helper'
-$PauseEvent   = 'Global\PiFocusPauseEvent'
+# A 32-bit PowerShell (Intune runs scripts 32-bit unless told otherwise) sees the
+# 32-bit registry and cannot test-load 64-bit files: run again in the 64-bit one.
+if ($env:PROCESSOR_ARCHITEW6432 -eq 'AMD64') {
+    $ps64 = Join-Path $env:WINDIR 'SysNative\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $ps64) {
+        $relaunch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Days', $Days)
+        if ($NoUpload) { $relaunch += '-NoUpload' }
+        if ($NoZip)    { $relaunch += '-NoZip' }
+        & $ps64 @relaunch
+        exit $LASTEXITCODE
+    }
+}
 
-$AgentSiblingDlls = @("libcrypto-3-x64.dll","libssl-3-x64.dll","sentry.dll","vcruntime140_1.dll")
-$CrtDlls          = @("MSVCP140.dll","VCRUNTIME140.dll","VCRUNTIME140_1.dll")
+$ErrorActionPreference = 'Continue'
+$ProgressPreference    = 'SilentlyContinue'
+$script:T0       = Get-Date
+if ($Days -lt 1) { $Days = 1 }
+$script:Since    = $script:T0.AddDays(-$Days)
+$script:LangMode = [string]$ExecutionContext.SessionState.LanguageMode
+$script:ScriptVersion = '2.0 (2026-12-10)'
 
-# Electron app paths - filled in after we know the active user (Section 0)
-$ElectronAppLog    = $null
-$ElectronBinDir    = $null
-$ElectronUserTemp  = $null
+#==============================================================================
+# Environments (mirror of Env.h / Env-Config.ps1 / env.ts)
+#==============================================================================
+$script:Envs = @(
+    @{ Name = 'prod'; Service = 'PiFocusWindowService'; Display = 'PiFocus Window Service'
+       InstallDir = 'C:\Program Files\PiFocus\Agent'; DataDir = 'C:\ProgramData\PiFocus'; MonDir = 'C:\ProgramData\ProgramMonitor'
+       Hklm = 'SOFTWARE\PiFocus'; Hkcu = 'Software\PiFocus'; Pipe = 'PiFocusIPC'
+       PauseEvent = 'Global\PiFocusPauseEvent'; ModeEvent = 'Global\PiFocusModeChanged'; HelperMutex = 'Global\PiFocusHelperSingleton'
+       ApiHost = 'api.penpencil.co'; WsHost = 'pi-os-backend.penpencil.co'
+       AppDirName = 'pi-focus-business-app'; AppExe = 'piFocus Business.exe' },
+    @{ Name = 'stage'; Service = 'PiFocusWindowServiceStage'; Display = 'PiFocus Window Service (Staging)'
+       InstallDir = 'C:\Program Files\PiFocus\AgentStage'; DataDir = 'C:\ProgramData\PiFocusStage'; MonDir = 'C:\ProgramData\ProgramMonitorStage'
+       Hklm = 'SOFTWARE\PiFocusStage'; Hkcu = 'Software\PiFocusStage'; Pipe = 'PiFocusIPCStage'
+       PauseEvent = 'Global\PiFocusPauseEventStage'; ModeEvent = 'Global\PiFocusModeChangedStage'; HelperMutex = 'Global\PiFocusHelperSingletonStage'
+       ApiHost = 'stage-api.penpencil.co'; WsHost = 'pi-os-backend-stage.penpencil.co'
+       AppDirName = 'pi-focus-business-app-stage'; AppExe = 'piFocus Business Staging.exe' }
+)
+$script:ApiPrefix   = '/pi-os-backend/v1/pi-focus-business'
+$script:TokenEntropy = 'PiFocus.DeviceApiKey.v1'     # DeviceToken.cpp / DeviceTokenManager.cpp
+# Anything that names a PiFocus file, folder, service or app.
+$script:OurRx   = '(?i)pifocus|windowservice\.exe|helperservice\.exe|pi-focus-business|programmonitor'
+$script:StageRx = '(?i)pifocus\w*stage|agentstage|programmonitorstage|\(staging\)|pi-focus-business-app-stage|business staging'
+# Where the report is uploaded (kept on STAGE on purpose; the network checks
+# below test the host each installed agent really uses).
+$script:DiagUploadHost = 'stage-api.penpencil.co'
 
-#------------------------------------------------------------------- reporting
-$script:ReportLines = New-Object System.Collections.Generic.List[string]
-$script:Findings     = @{}   # flags used by the final verdict
+#==============================================================================
+# Output and small helpers
+#==============================================================================
+# Everything below must also run in Constrained Language Mode (devices with an
+# App Control / WDAC policy run unsigned scripts that way): no [pscustomobject],
+# no New-Object of .NET types, no [math]/[Convert]/[IO.File]/[Environment] calls.
+# Records are hashtables, lists are plain arrays.
+function New-List { return ,@() }
+$script:Lines   = New-List
+$script:Gaps    = New-List     # checks that could not run, and why
+$script:Timing  = New-List
+$script:Items   = New-List     # every problem signal, grouped
+$script:ItemIdx = @{}
+$script:Changes = New-List     # what changed on the device, with times
+$Dev = @{}                       # device facts
 
-function Line { param([string]$Text,[string]$Color="Gray")
+function Out-Rep { param([string]$Text = '', [string]$Color = 'Gray')
+    if ($script:Colors -notcontains $Color) { $Color = 'Gray' }
     Write-Host $Text -ForegroundColor $Color
-    $script:ReportLines.Add($Text)
+    $script:Lines += $Text
 }
-function Section { param([string]$Title)
-    Line ""
-    Line ("=" * 78) "DarkCyan"
-    Line ("  $Title") "Cyan"
-    Line ("=" * 78) "DarkCyan"
+function Out-Head { param([string]$Title)
+    Out-Rep ''
+    Out-Rep ('=' * 100) 'DarkCyan'
+    Out-Rep ('  ' + $Title) 'Cyan'
+    Out-Rep ('=' * 100) 'DarkCyan'
 }
-function Check {
-    param([string]$Name,[ValidateSet("PASS","WARN","FAIL","INFO")]$Status,[string]$Detail="")
-    $tag = switch ($Status) { "PASS"{"[ PASS ]"} "WARN"{"[ WARN ]"} "FAIL"{"[ FAIL ]"} "INFO"{"[ INFO ]"} }
-    $col = switch ($Status) { "PASS"{"Green"} "WARN"{"Yellow"} "FAIL"{"Red"} "INFO"{"Gray"} }
-    $pad = $Name.PadRight(46)
-    Line ("{0} {1} {2}" -f $tag,$pad,$Detail) $col
+function Out-Sub { param([string]$Title) Out-Rep ''; Out-Rep ('  -- ' + $Title + ' --') 'DarkCyan' }
+function Out-KV  { param([string]$K, $V, [string]$Color = 'Gray') Out-Rep (('    {0,-30} {1}' -f $K, $V)) $Color }
+
+function Step { param([string]$StepName, [scriptblock]$StepBody)
+    $t = Get-Date
+    Write-Host ('  ... ' + $StepName) -ForegroundColor DarkGray
+    try { & $StepBody } catch { $script:Gaps += ('{0}: {1}' -f $StepName, $_.Exception.Message) }
+    $script:Timing += ('{0,-52} {1,6:N1} s' -f $StepName, ((Get-Date) - $t).TotalSeconds)
+}
+function Add-Gap { param([string]$Text) $script:Gaps += $Text }
+
+# Small helpers that avoid .NET static calls (refused in Constrained Language).
+$script:Colors = 'Black','DarkBlue','DarkGreen','DarkCyan','DarkRed','DarkMagenta','DarkYellow','Gray','DarkGray','Blue','Green','Cyan','Red','Magenta','Yellow','White'
+function Round1 { param($N) if ($null -eq $N) { return $null } return [double]('{0:F1}' -f [double]$N) }
+function Abs1   { param($N) $n = [double]$N; if ($n -lt 0) { return -$n } return $n }
+function Min2   { param($A, $B) if ($A -lt $B) { return $A } return $B }
+function ConvertFrom-Hex { param([string]$Hex)   # '80070005' -> 2147942405 (unsigned)
+    $v = [long]('0x' + $Hex)
+    if ($v -lt 0) { $v += 4294967296 }
+    return $v
+}
+function Read-Lines { param([string]$Path)
+    # the comma keeps the lazy reader whole, so big logs stream instead of piling up
+    try { return ,([System.IO.File]::ReadLines($Path)) } catch {}
+    return ,@(Get-Content -LiteralPath $Path -ErrorAction Stop)
+}
+function Read-Text { param([string]$Path, [switch]$Unicode)
+    if ($Unicode) {
+        try { return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::Unicode) } catch {}
+        return (Get-Content -LiteralPath $Path -Raw -Encoding Unicode -ErrorAction Stop)
+    }
+    try { return [System.IO.File]::ReadAllText($Path) } catch {}
+    return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop)
 }
 
-#----------------------------------------------------------------- small utils
-function Test-Tcp { param($HostName,$Port,$TimeoutMs=4000)
-    try {
-        $c = New-Object System.Net.Sockets.TcpClient
-        $iar = $c.BeginConnect($HostName,$Port,$null,$null)
-        $ok  = $iar.AsyncWaitHandle.WaitOne($TimeoutMs,$false)
-        if ($ok -and $c.Connected) { $c.EndConnect($iar); $c.Close(); return $true }
-        $c.Close(); return $false
-    } catch { return $false }
+function Fmt-Time { param($T) if ($T -is [datetime]) { return $T.ToString('yyyy-MM-dd HH:mm') } return '-' }
+function Fmt-Age  { param($T)
+    if (-not ($T -is [datetime])) { return 'never' }
+    $s = ($script:T0 - $T).TotalSeconds
+    if ($s -lt 0) { $s = 0 }
+    if ($s -lt 120)   { return ('{0:N0} s ago' -f $s) }
+    if ($s -lt 7200)  { return ('{0:N0} min ago' -f ($s / 60)) }
+    if ($s -lt 172800){ return ('{0:N1} h ago' -f ($s / 3600)) }
+    return ('{0:N1} days ago' -f ($s / 86400))
 }
-function Mask { param($s)
-    if ([string]::IsNullOrEmpty($s)) { return "<empty>" }
-    if ($s.Length -le 8) { return ("*" * $s.Length) }
-    return ($s.Substring(0,4) + "..." + $s.Substring($s.Length-4) + "  (len=$($s.Length))")
+function Short { param([string]$S, [int]$Max = 220)
+    if (-not $S) { return '' }
+    $S = ($S -replace '\s+', ' ').Trim()
+    if ($S.Length -gt $Max) { return $S.Substring(0, $Max) + '...' }
+    return $S
 }
-# Read the last N lines of a JSON-lines log and return parsed objects (best-effort)
-# Events come back in file order. When several daily files are combined, read
-# them OLDEST FIRST, so 'Select-Object -Last 1' really is the newest event.
-function Read-NdjsonTail { param($Path,$Tail=4000)
-    $out = New-Object System.Collections.Generic.List[object]
-    if (-not (Test-Path $Path)) { return $out }
-    try {
-        $lines = Get-Content -Path $Path -Tail $Tail -ErrorAction Stop
-        foreach ($ln in $lines) {
-            if ([string]::IsNullOrWhiteSpace($ln)) { continue }
-            try { $out.Add(($ln | ConvertFrom-Json)) } catch {}
+# Never print keys or tokens: mask anything that looks like one.
+function Hide-Secrets { param([string]$S)
+    if (-not $S) { return $S }
+    $S = $S -replace '(?i)("?(?:xx-device-token|device-?token|deviceapikey|apikey|api_key|authorization|bearer|access_?token|refresh_?token|id_?token|secret|password)"?\s*[:=]\s*"?)([^\s",;}]{4,})', '$1<hidden>'
+    $S = $S -replace 'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}', '<jwt-hidden>'
+    # device keys are "<id>.<secret>": two long parts with digits in both
+    $S = $S -replace '\b(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,}\.(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{32,}\b', '<key-hidden>'
+    return $S
+}
+# Collapse numbers, ids and hex so the same message groups together.
+function Get-Template { param([string]$S)
+    if (-not $S) { return '' }
+    $t = $S -replace '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', '<id>'
+    $t = $t -replace '0x[0-9a-fA-F]+', '<hex>'
+    $t = $t -replace '\b[0-9a-fA-F]{16,}\b', '<id>'
+    $t = $t -replace '\d+', '#'
+    $t = ($t -replace '\s+', ' ').Trim()
+    if ($t.Length -gt 180) { $t = $t.Substring(0, 180) }
+    return $t
+}
+function Get-Latest { param($Times)
+    $x = @(@($Times) | Where-Object { $_ -is [datetime] } | Sort-Object)
+    if ($x.Count -gt 0) { return $x[-1] }
+    return $null
+}
+function To-Date { param($V)
+    if ($null -eq $V) { return $null }
+    if ($V -is [datetime]) { return $V }
+    try { return [datetime]$V } catch { return $null }
+}
+
+#==============================================================================
+# Native helper (Windows APIs). Not available in Constrained Language Mode:
+# then the script falls back to cmdlets and says what it could not check.
+#==============================================================================
+$script:Native = $false
+$NativeCode = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+
+public static class PFDiag
+{
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FreeLibrary(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern int FormatMessageW(uint flags, IntPtr source, uint id, uint lang, StringBuilder buf, int size, IntPtr args);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenEventW(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenMutexW(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll")]
+    static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")]
+    public static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSQueryUserToken(uint session, out IntPtr token);
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr info, out int count);
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSQuerySessionInformationW(IntPtr server, uint session, int cls, out IntPtr buf, out uint bytes);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr p);
+    [DllImport("user32.dll")]
+    static extern bool GetLastInputInfo(ref LASTINPUTINFO lii);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct WTS_SESSION_INFO { public uint SessionId; public IntPtr WinStationName; public int State; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX; public int dwY; public int dwXSize; public int dwYSize; public int dwXCountChars;
+        public int dwYCountChars; public int dwFillAttribute; public int dwFlags; public short wShowWindow;
+        public short cbReserved2; public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags,
+                                      IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+    // Text Windows has for an error code (Win32, NTSTATUS via ntdll.dll, WinHTTP via winhttp.dll).
+    public static string Message(uint code, string module)
+    {
+        uint flags = 0x1000 | 0x200;
+        IntPtr h = IntPtr.Zero;
+        if (!String.IsNullOrEmpty(module)) {
+            h = LoadLibraryExW(module, IntPtr.Zero, 0x2 | 0x800);
+            if (h != IntPtr.Zero) flags |= 0x800;
         }
-    } catch {}
-    return $out
-}
-
-#============================================================================ 0
-Section "0. ENVIRONMENT"
-$now = Get-Date
-Line ("Run time      : {0}" -f $now)
-Line ("Computer      : {0}" -f $env:COMPUTERNAME)
-try { $os = Get-CimInstance Win32_OperatingSystem; Line ("OS            : {0} (Build {1})" -f $os.Caption,$os.BuildNumber) } catch {}
-$me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-$elevated = ([System.Security.Principal.WindowsPrincipal]$me).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
-Line ("Running as    : {0}" -f $me.Name)
-if ($elevated) { Check "Elevated (admin)" "PASS" } else { Check "Elevated (admin)" "FAIL" "Re-run in an ADMIN PowerShell - many checks need it" }
-
-# Active console user (the person being tracked)
-$ConsoleUser = $null; $ConsoleSid = $null; $ConsoleSession = $null
-try { $ConsoleUser = (Get-CimInstance Win32_ComputerSystem).UserName } catch {}
-if (-not $ConsoleUser) {
-    try {
-        $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
-        if ($exp) { $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner; $ConsoleUser = "$($o.Domain)\$($o.User)" }
-    } catch {}
-}
-try { $ConsoleSession = (Get-Process explorer -ErrorAction SilentlyContinue | Select-Object -First 1).SessionId } catch {}
-if ($ConsoleUser) {
-    try { $ConsoleSid = (New-Object System.Security.Principal.NTAccount($ConsoleUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}
-    Check "Active console user" "INFO" ("{0}  (session {1}, SID {2})" -f $ConsoleUser,$ConsoleSession,$ConsoleSid)
-} else {
-    Check "Active console user" "WARN" "No interactive user detected - token & helper-session checks limited"
-}
-
-# Resolve the affected user's profile path, then pin the Electron paths to it
-$UserProfilePath = $null
-if ($ConsoleSid) {
-    try { $UserProfilePath = (Get-CimInstance Win32_UserProfile -Filter "SID='$ConsoleSid'" -ErrorAction Stop).LocalPath } catch {}
-}
-if (-not $UserProfilePath -and $ConsoleUser) {
-    $shortName = ($ConsoleUser -split "\\")[-1]
-    $cand = Join-Path $env:SystemDrive ("Users\" + $shortName)
-    if (Test-Path $cand) { $UserProfilePath = $cand }
-}
-if ($UserProfilePath) {
-    $ElectronAppLog   = Join-Path $UserProfilePath "AppData\Roaming\pi-focus-business-app\app.log"
-    $ElectronBinDir   = Join-Path $UserProfilePath "AppData\Local\Programs\pi-focus-business-app\resources\binaries"
-    $ElectronAppExe   = Join-Path $UserProfilePath "AppData\Local\Programs\pi-focus-business-app\piFocus Business.exe"
-    $ElectronUserData = Join-Path $UserProfilePath "AppData\Roaming\pi-focus-business-app"
-    $ElectronUserTemp = Join-Path $UserProfilePath "AppData\Local\Temp"
-    Check "User profile" "INFO" $UserProfilePath
-} else {
-    Check "User profile" "WARN" "could not resolve - Electron app log/binaries cannot be located"
-}
-
-# ------------ TEMP-profile detection ---------------------------------------
-# If Windows loaded a temporary profile at logon (real profile corrupted / stuck
-# / locked by another session), every per-user check below is a FALSE NEGATIVE
-# because the user's real HKCU, AppData, Run key, etc. are not on this session.
-# Flag it LOUDLY so IT doesn't chase 20 phantom problems.
-$Findings.TempProfile = $false
-$tempReason = $null
-if ($UserProfilePath -and $UserProfilePath -match "\((?i:Temp)\)\s*$|\\TEMP(\.[^\\]+)?$") {
-    $Findings.TempProfile = $true; $tempReason = "profile path suffix '(Temp)'"
-}
-if ($ConsoleSid) {
-    try {
-        $up = Get-CimInstance Win32_UserProfile -Filter "SID='$ConsoleSid'" -ErrorAction Stop
-        # Win32_UserProfile.Status bitmask: 1=Temporary, 8=Corrupted
-        if ($up.Status -band 1) { $Findings.TempProfile = $true; $tempReason = "Win32_UserProfile.Status has TEMPORARY bit set" }
-        if ($up.Status -band 8) { $Findings.TempProfile = $true; $tempReason = "Win32_UserProfile.Status has CORRUPTED bit set" }
-    } catch {}
-}
-if ($Findings.TempProfile) {
-    Check "TEMP profile detected" "FAIL" ("This session is on a Windows TEMPORARY profile ($tempReason). EVERY per-user check below (Electron app, token, autolaunch, app.log, HKCU) reflects the empty temp profile - NOT the user's real state. FIX the profile first (sign out + reboot; if still Temp, check Event Viewer -> User Profile Service, and HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\<SID> for a .bak entry) then re-run this script.")
-} else {
-    Check "TEMP profile detected" "PASS" "real profile loaded"
-}
-
-# ------------ BIOS serial (Win32_BIOS is Win11-24H2+-proof, wmic isn't) -----
-try {
-    $bios = Get-CimInstance Win32_BIOS -ErrorAction Stop
-    $serial = ($bios.SerialNumber -as [string])
-    if ($serial) { $serial = $serial.Trim() }
-    if ([string]::IsNullOrWhiteSpace($serial) -or $serial -match "^(?i:default string|to be filled by o\.e\.m|to be filled|none|na|n/a|unknown|system serial number|0)$") {
-        Check "BIOS serial number" "WARN" ("'{0}' (placeholder - backend may reject or dedupe under a UUID-style fallback)" -f $bios.SerialNumber)
-    } else {
-        Check "BIOS serial number" "PASS" $serial
-    }
-} catch { Check "BIOS serial number" "INFO" "could not query Win32_BIOS" }
-
-# ------------ Intune / AzureAD enrollment - answers "is this device managed?"
-try {
-    $dsr = & dsregcmd /status 2>$null
-    $azAd = if ($m = ($dsr | Select-String "^\s*AzureAdJoined\s*:\s*(YES|NO)").Matches) { $m.Groups[1].Value } else { "" }
-    $dom  = if ($m = ($dsr | Select-String "^\s*DomainJoined\s*:\s*(YES|NO)").Matches)   { $m.Groups[1].Value } else { "" }
-    $mdm  = if ($m = ($dsr | Select-String "^\s*MdmUrl\s*:\s*(.+)$").Matches)             { $m.Groups[1].Value.Trim() } else { "" }
-    $mdmYes = -not [string]::IsNullOrWhiteSpace($mdm)
-    $joinType = if ($azAd -eq "YES") { "AzureAD-joined" } elseif ($dom -eq "YES") { "AD-joined" } else { "Workgroup (personal device)" }
-    $Findings.IntuneEnrolled = $mdmYes
-    $Findings.PersonalDevice = ($azAd -ne "YES" -and $dom -ne "YES")
-    if ($mdmYes) { Check "Device enrollment" "PASS" ("{0} + MDM-enrolled ({1})" -f $joinType,$mdm) }
-    else         { Check "Device enrollment" "INFO" ("{0}, no MDM enrollment - Intune push not possible, expect Electron install topology" -f $joinType) }
-} catch { Check "Device enrollment" "INFO" "dsregcmd not available" }
-
-# ------------ DEVICE IDENTITY the agent sends to /machine-key ---------------
-# THE crux for "no token / machine-key fails". WindowService (SystemMonitor::
-# getSerialNumber) resolves ONE id and puts it in GET /user-devices/<ID>/machine-key.
-# Resolution order:  1) BIOS serial (if usable)  2) Intune EntDMID  3) MachineGuid.
-# The backend maps devices by EntDMID -- so if EntDMID is NOT found here, the agent
-# falls through to MachineGuid, the backend can't match it, and token fetch fails
-# ("JSON parse failed on machine-key response") -> no token -> 0 hrs.
-$idBiosUsable = -not ([string]::IsNullOrWhiteSpace($serial) -or $serial -match "^(?i:default string|to be filled by o\.e\.m|to be filled|none|na|n/a|unknown|system serial number|0)$")
-
-# EntDMID -- read EXACTLY like C++ FetchIntuneDMID(): first enrolment whose
-# DMClient\MS DM Server has a non-empty EntDMID (REG_SZ).
-$entDmid = $null; $entEnrolls = 0; $entWithId = 0
-try {
-    foreach ($ek in (Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction Stop)) {
-        $dmp = Join-Path $ek.PSPath 'DMClient\MS DM Server'
-        if (Test-Path $dmp) {
-            $entEnrolls++
-            $v = (Get-ItemProperty $dmp -Name EntDMID -ErrorAction SilentlyContinue).EntDMID
-            if (-not [string]::IsNullOrWhiteSpace($v)) { $entWithId++; if (-not $entDmid) { $entDmid = "$v".ToUpper() } }
-        }
-    }
-} catch {}
-# DeviceClientId (for reference / diagnostics-upload identity)
-$devClientId = $null
-try {
-    $enr = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Enrollments\*' -ErrorAction SilentlyContinue |
-           Where-Object { $_.ProviderID -eq 'MS DM Server' -and $_.DeviceClientId } | Select-Object -First 1
-    if ($enr) { $devClientId = "$($enr.DeviceClientId)" }
-} catch {}
-$machineGuid = $null
-try { $machineGuid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction SilentlyContinue).MachineGuid } catch {}
-
-# Mirror the agent's chain to show what it WILL send
-$resolvedId = $null; $resolvedSrc = $null
-if     ($idBiosUsable) { $resolvedId = $serial;      $resolvedSrc = 'BIOS serial' }
-elseif ($entDmid)      { $resolvedId = $entDmid;     $resolvedSrc = 'EntDMID' }
-elseif ($machineGuid)  { $resolvedId = $machineGuid; $resolvedSrc = 'MachineGuid (LAST resort)' }
-
-$Findings.EntDmidMissing    = (-not $idBiosUsable -and -not $entDmid)
-$Findings.IdentityFallbackMachineGuid = ($resolvedSrc -eq 'MachineGuid (LAST resort)')
-
-$entSt = if ($idBiosUsable) { 'INFO' } elseif ($entDmid) { 'PASS' } else { 'FAIL' }
-Check "Intune EntDMID (agent fallback ID)" $entSt $(
-    if ($idBiosUsable)  { "serial usable -> EntDMID not needed" }
-    elseif ($entDmid)   { "{0}  ({1}/{2} MS-DM-Server enrolment(s) carry EntDMID)" -f $entDmid,$entWithId,$entEnrolls }
-    else                { "NOT FOUND ({0} MS-DM-Server enrolment(s), 0 with EntDMID) -> agent falls back to MachineGuid, which the backend CANNOT map -> no token" -f $entEnrolls } )
-if ($devClientId) { Check "Intune DeviceClientId (reference)" "INFO" $devClientId }
-$resSt = if ($Findings.IdentityFallbackMachineGuid) { 'WARN' } elseif ($resolvedId) { 'PASS' } else { 'FAIL' }
-Check "Resolved identity -> machine-key" $resSt $(
-    if ($resolvedId) { "{0}   [source: {1}]   agent calls GET /user-devices/{0}/machine-key" -f $resolvedId,$resolvedSrc }
-    else             { "could not resolve any identity (no serial, no EntDMID, no MachineGuid)" } )
-
-#============================================================================ 1
-Section "1. INSTALLATION INTEGRITY"
-$Findings.AgentExe = Test-Path $AgentExe
-if ($Findings.AgentExe) {
-    $fi = Get-Item $AgentExe
-    $fv = $fi.VersionInfo.FileVersion
-    Check "WindowService.exe present" "PASS" ("ver={0}  size={1}KB  modified={2}" -f $fv,[int]($fi.Length/1KB),$fi.LastWriteTime)
-} else { Check "WindowService.exe present" "FAIL" $AgentExe }
-
-$Findings.HelperExe = Test-Path $HelperExe
-if ($Findings.HelperExe) {
-    $hi = Get-Item $HelperExe
-    Check "HelperService.exe present" "PASS" ("ver={0}  size={1}KB  modified={2}" -f $hi.VersionInfo.FileVersion,[int]($hi.Length/1KB),$hi.LastWriteTime)
-} else { Check "HelperService.exe present" "FAIL" $HelperExe }
-
-if (Test-Path $VersionFile) {
-    $vtxt = (Get-Content $VersionFile -Raw).Trim()
-    Check "version.txt" "INFO" $vtxt
-} else { Check "version.txt" "WARN" "missing (detection rule will fail this device)" }
-
-# bundled sibling DLLs
-$missingSib = @()
-foreach ($d in $AgentSiblingDlls) { if (-not (Test-Path (Join-Path $AgentDir $d))) { $missingSib += $d } }
-if ($missingSib.Count -eq 0) { Check "Bundled DLLs (Agent dir)" "PASS" ($AgentSiblingDlls -join ", ") }
-else { Check "Bundled DLLs (Agent dir)" "FAIL" ("MISSING: " + ($missingSib -join ", ")) }
-
-# VC++ runtime (the classic Error 1067 cause) - present if in System32 OR beside exe
-$sys32 = Join-Path $env:WINDIR "System32"
-$crtMissing = @()
-foreach ($d in $CrtDlls) {
-    $inSys  = Test-Path (Join-Path $sys32 $d)
-    $inApp  = Test-Path (Join-Path $AgentDir $d)
-    if (-not ($inSys -or $inApp)) { $crtMissing += $d }
-}
-$Findings.CrtMissing = $crtMissing
-if ($crtMissing.Count -eq 0) { Check "VC++ runtime (MSVCP140/VCRUNTIME140)" "PASS" "resolvable" }
-else { Check "VC++ runtime (MSVCP140/VCRUNTIME140)" "FAIL" ("NOT FOUND in System32 or app dir: " + ($crtMissing -join ", ") + "  => service load fails with 0xC0000135 / Error 1067") }
-# VC++ redist registry marker - and verify the version is recent enough.
-# Binaries built with VS 2022 (toolset 14.30+) MUST be paired with a redist
-# at >= 14.30; older redist (e.g. v14.11 from VS 2017 RTW) causes the
-# bundled vcruntime140_1.dll to skew against System32's MSVCP140.dll and
-# the service dies with 0xC0000005 ACCESS_VIOLATION inside MSVCP140.
-try {
-    $rt = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" -ErrorAction Stop
-    $vStr = ($rt.Version -replace '^v','').Trim()
-    $parts = $vStr.Split('.')
-    if ($parts.Length -ge 2) {
-        $rnum = [int]$parts[0] * 100 + [int]$parts[1]
-        if ($rnum -lt 1430) {
-            $Findings.RedistTooOld = $true
-            Check "VC++ 2015-2022 x64 redist" "FAIL" ("Installed v{0} -- TOO OLD (need >= 14.30). System32 MSVCP140 will ABI-skew against the bundled VCRUNTIME140_1 -> ACCESS_VIOLATION at startup. Install https://aka.ms/vs/17/release/vc_redist.x64.exe, OR redeploy the build that bundles msvcp140.dll + vcruntime140.dll app-locally." -f $vStr)
-        } else {
-            Check "VC++ 2015-2022 x64 redist" "PASS" ("v{0} (>= 14.30 OK)" -f $vStr)
-        }
-    } else {
-        Check "VC++ 2015-2022 x64 redist" "WARN" ("v{0} cannot be parsed" -f $vStr)
-    }
-} catch { Check "VC++ 2015-2022 x64 redist" "WARN" "redist registry key not found - relying on app-local bundled DLLs" }
-
-# Electron-bundled binaries (the app uses a DIFFERENT install topology than install.ps1
-# - it points the service at the in-app exe instead of C:\Program Files\PiFocus\Agent)
-$Findings.ElectronInstalled = $false
-if ($ElectronBinDir -and (Test-Path $ElectronBinDir)) {
-    $Findings.ElectronInstalled = $true
-    $ews = Join-Path $ElectronBinDir "WindowService.exe"
-    $ehs = Join-Path $ElectronBinDir "HelperService.exe"
-    if (Test-Path $ews) {
-        $i = Get-Item $ews
-        Check "Electron-bundled WindowService.exe" "PASS" ("ver={0}  modified={1}" -f $i.VersionInfo.FileVersion,$i.LastWriteTime)
-    } else { Check "Electron-bundled WindowService.exe" "WARN" "missing under resources\binaries" }
-    if (Test-Path $ehs) { Check "Electron-bundled HelperService.exe" "PASS" } else { Check "Electron-bundled HelperService.exe" "WARN" "missing" }
-} elseif ($ElectronBinDir) {
-    Check "Electron app bundle" "INFO" "$ElectronBinDir not found - app may not be installed on this device"
-}
-
-#============================================================================ 1b
-Section "1b. ELECTRON DESKTOP APP (piFocus Business)"
-if (-not $ElectronAppExe) {
-    Check "Electron app" "INFO" "user profile not resolved - skipping"
-} else {
-    if (Test-Path $ElectronAppExe) {
-        $ai = Get-Item $ElectronAppExe
-        $Findings.ElectronAppInstalled = $true
-        Check "Desktop app installed" "PASS" ("ver={0}  modified={1}" -f $ai.VersionInfo.FileVersion,$ai.LastWriteTime)
-    } else {
-        Check "Desktop app installed" "FAIL" ("missing: {0}  - the PiFocus app itself is not installed on this profile" -f $ElectronAppExe)
+        StringBuilder sb = new StringBuilder(4096);
+        int n = FormatMessageW(flags, h, code, 0, sb, sb.Capacity, IntPtr.Zero);
+        if (h != IntPtr.Zero) FreeLibrary(h);
+        if (n <= 0) return null;
+        return sb.ToString().Replace("\r", " ").Replace("\n", " ").Trim();
     }
 
-    # Process running
-    $procs = @(Get-Process -Name "piFocus Business" -ErrorAction SilentlyContinue)
-    if ($procs.Count -gt 0) {
-        $Findings.ElectronAppRunning = $true
-        $sids = ($procs | ForEach-Object { "PID $($_.Id) session $($_.SessionId)" }) -join ", "
-        $st = if ($procs.Count -gt 1) { "WARN" } else { "PASS" }
-        $note = if ($procs.Count -gt 1) { "  (>1 process = multi-instance / restart loop)" } else { "" }
-        Check "Desktop app process" $st ("$sids$note")
-    } else {
-        Check "Desktop app process" "WARN" "not running right now (token may go stale, autolaunch may have been disabled)"
+    // Can Windows start this exe here? The process is created SUSPENDED and
+    // killed at once: none of its code runs. App Control, AppLocker, Smart App
+    // Control and antivirus decide at this point. 0 = allowed, else Win32 error.
+    public static int ProbeExe(string path)
+    {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        PROCESS_INFORMATION pi;
+        StringBuilder cmd = new StringBuilder("\"" + path + "\" --pifocus-diagnose-probe");
+        bool ok = CreateProcessW(path, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x4 | 0x08000000, IntPtr.Zero,
+                                 Path.GetDirectoryName(path), ref si, out pi);
+        if (!ok) return Marshal.GetLastWin32Error();
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 0;
     }
 
-    # Auto-launch registry key (HKCU\...\Run)
-    try {
-        $runKey = "Registry::HKEY_USERS\$ConsoleSid\Software\Microsoft\Windows\CurrentVersion\Run"
-        if (-not $ConsoleSid -or -not (Test-Path $runKey)) { $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" }
-        $runVals = Get-ItemProperty $runKey -ErrorAction Stop
-        $piRun = $runVals.PSObject.Properties | Where-Object { $_.Value -match "pi-focus-business|piFocus" }
-        if ($piRun) {
-            Check "Auto-launch registered" "PASS" ("{0} = {1}" -f $piRun.Name, ($piRun.Value | Out-String).Trim())
-        } else {
-            Check "Auto-launch registered" "WARN" "no PiFocus value under HKCU\...\Run - app won't auto-start at login"
-        }
-    } catch { Check "Auto-launch registered" "INFO" "could not read Run key ($($_.Exception.Message))" }
-
-    # User-data dir
-    if ($ElectronUserData -and (Test-Path $ElectronUserData)) {
-        $sz = 0
-        try { $sz = [int]((Get-ChildItem $ElectronUserData -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum / 1KB) } catch {}
-        Check "User-data dir" "PASS" ("$ElectronUserData  ({0}KB)" -f $sz)
-    } elseif ($ElectronUserData) {
-        Check "User-data dir" "WARN" "$ElectronUserData missing - app never finished first launch on this profile"
+    // Can Windows map this DLL as code? DONT_RESOLVE_DLL_REFERENCES: DllMain does not run.
+    public static int ProbeDll(string path)
+    {
+        IntPtr h = LoadLibraryExW(path, IntPtr.Zero, 0x1);
+        if (h == IntPtr.Zero) return Marshal.GetLastWin32Error();
+        FreeLibrary(h);
+        return 0;
     }
 
-    # Chromium crash dumps (Electron writes minidumps here when the app itself crashes)
-    $crashDirs = @()
-    if ($ElectronUserData) {
-        foreach ($sub in @("Crashpad\reports","Crash Reports\reports","Crashpad\completed")) {
-            $p = Join-Path $ElectronUserData $sub
-            if (Test-Path $p) { $crashDirs += $p }
-        }
-    }
-    if ($crashDirs.Count -gt 0) {
-        foreach ($cd in $crashDirs) {
-            $dmp = @(Get-ChildItem $cd -Filter "*.dmp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5)
-            if ($dmp.Count -gt 0) {
-                $Findings.ElectronCrashes = $true
-                Check "Electron Chromium crash dumps" "FAIL" ("{0} dump(s) in {1}; newest @ {2}" -f $dmp.Count,$cd,$dmp[0].LastWriteTime)
-            } else { Check "Electron Chromium crash dumps" "PASS" ("none in {0}" -f $cd) }
-        }
-    } else { Check "Electron Chromium crash dumps" "INFO" "no Crashpad dir (no crashes recorded, or app never launched)" }
-}
-
-# ------------ Detected deployment topology --------------------------------
-# Prints the ONE thing the Intune team wants to see first: which install
-# topology this device is actually using, cross-referenced with whether the
-# device is even MDM-enrolled. Catches "Electron app on a company machine
-# that should have been Intune-only" and "no PiFocus at all on a device
-# that should have been assigned the Intune app".
-$topo =
-    if     ($Findings.AgentExe -and $Findings.ElectronAppInstalled) { "BOTH (Intune install + Electron app both present)" }
-    elseif ($Findings.AgentExe)                                      { "Intune-only" }
-    elseif ($Findings.ElectronAppInstalled)                          { "Electron-only" }
-    else                                                             { "NONE - PiFocus is not installed on this device" }
-$Findings.Topology = $topo
-$expected = if ($Findings.IntuneEnrolled) { "Intune" } elseif ($Findings.PersonalDevice) { "Electron" } else { "either" }
-$mismatch = ($Findings.IntuneEnrolled -and $topo -eq "Electron-only") -or ($Findings.PersonalDevice -and $topo -eq "Intune-only")
-$st = if ($topo -like "NONE*") { "FAIL" } elseif ($topo -like "BOTH*" -or $mismatch) { "WARN" } else { "PASS" }
-$note = if ($mismatch) { "  <-- MISMATCH: device enrollment expects $expected topology" } else { "" }
-Check "Detected deployment topology" $st ($topo + $note)
-
-#============================================================================ 2
-Section "2. WINDOWS SERVICE ($ServiceName)"
-$svc = $null
-try { $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop } catch {}
-$Findings.SvcRunning = $false
-if (-not $svc) {
-    Check "Service registered" "FAIL" "Not found - install did not create the service"
-} else {
-    Check "Service registered" "PASS" ("State={0}  StartMode={1}  Account={2}  PID={3}" -f $svc.State,$svc.StartMode,$svc.StartName,$svc.ProcessId)
-    if ($svc.State -eq "Running") { $Findings.SvcRunning = $true; Check "Service running" "PASS" }
-    else { Check "Service running" "FAIL" ("State={0}  ExitCode={1}" -f $svc.State,$svc.ExitCode) }
-    if ($svc.StartMode -ne "Auto") { Check "Start type" "WARN" ("expected Auto, got {0}" -f $svc.StartMode) }
-    if ($svc.PathName -notmatch "--service") { Check "ImagePath has --service" "WARN" $svc.PathName }
-    else { Check "ImagePath" "INFO" $svc.PathName }
-
-    # ZOMBIE-service detection - a common failure mode we've seen in the field:
-    # an old Electron install created the service pointing at its per-user
-    # binary, then the app was uninstalled but the uninstaller did NOT run
-    # 'sc delete $ServiceName'. The service registration remains and
-    # points at a deleted .exe. Every start attempt logs Event 7000, no data
-    # flows, and everything else in the diagnose looks superficially OK.
-    if ($svc.PathName -match '^\s*"([^"]+\.exe)"' -or $svc.PathName -match '^\s*(\S+\.exe)') {
-        $svcExe = $matches[1]
-        if ($svcExe -and -not (Test-Path $svcExe)) {
-            $Findings.StaleImagePath = $true
-            Check "Service binary on disk" "FAIL" ("$svcExe -- DELETED. The service registration is a ZOMBIE, points at a binary that no longer exists. This is why the service cannot start. FIX: 'sc.exe delete $ServiceName' as admin, then reinstall the current package (Intune install.ps1 or Electron app).")
-        } elseif ($svcExe) {
-            Check "Service binary on disk" "PASS" ("exists at $svcExe")
-        }
-    }
-}
-
-# restart-loop counters written by the service itself
-try {
-    $pf = Get-ItemProperty $HklmRoot -ErrorAction Stop
-    if ($null -ne $pf.WS_FastRestartCount) {
-        $rc = [int]$pf.WS_FastRestartCount
-        $lastStart = if ($pf.WS_LastStartUnix) { (Get-Date "1970-01-01Z").AddSeconds([int]$pf.WS_LastStartUnix).ToLocalTime() } else { "?" }
-        $Findings.RestartLoop = ($rc -ge 5)
-        if ($rc -ge 5) { Check "Restart-loop counter" "FAIL" ("WS_FastRestartCount={0} (>=5 = crash loop) lastStart={1}" -f $rc,$lastStart) }
-        elseif ($rc -gt 0) { Check "Restart-loop counter" "WARN" ("WS_FastRestartCount={0} lastStart={1}" -f $rc,$lastStart) }
-        else { Check "Restart-loop counter" "PASS" ("0  lastStart={0}" -f $lastStart) }
-    }
-    if ($null -ne $pf.DisableCrashReporting) { Check "DisableCrashReporting flag" "INFO" $pf.DisableCrashReporting }
-} catch {}
-
-# SCM + Application Error events (last 3 days)
-Line ""
-Line "  -- Service Control Manager / crash events (last 3 days) --" "DarkGray"
-$since = (Get-Date).AddDays(-3)
-# SCM Win32-error decoder (used below for Event 7000)
-$ScmWin32Decode = @{
-    2    = "ERROR_FILE_NOT_FOUND -- ImagePath points to a deleted binary (zombie service)"
-    3    = "ERROR_PATH_NOT_FOUND -- the folder containing the exe is gone"
-    5    = "ERROR_ACCESS_DENIED -- LocalSystem cannot read/exec the binary (NTFS ACL, AV lock)"
-    1053 = "ERROR_SERVICE_REQUEST_TIMEOUT -- process didn't report RUNNING in time"
-    1056 = "ERROR_SERVICE_ALREADY_RUNNING"
-    1058 = "ERROR_SERVICE_DISABLED"
-    1067 = "ERROR_PROCESS_ABORTED -- process died (missing DLL / CRT skew / native crash)"
-    1068 = "ERROR_SERVICE_DEPENDENCY_FAIL"
-    1069 = "ERROR_SERVICE_LOGON_FAILED"
-    1083 = "ERROR_SERVICE_NOT_IN_EXE -- StartServiceCtrlDispatcher never called"
-}
-try {
-    $scm = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control Manager'; StartTime=$since} -ErrorAction Stop |
-           Where-Object { $_.Message -match $ServiceName -or $_.Message -match "PiFocus" } | Select-Object -First 12
-    if ($scm) {
-        foreach ($e in $scm) {
-            # keep the full message (all non-empty lines joined) instead of truncating at the first newline
-            $lines = @($e.Message -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-            $head  = if ($lines.Count -gt 0) { $lines[0] } else { "" }
-            $tail  = if ($lines.Count -gt 1) { ($lines[1..($lines.Count-1)] -join "  |  ") } else { "" }
-            Line ("    {0}  Id={1}  {2}" -f $e.TimeCreated, $e.Id, $head)
-            if ($tail) { Line ("        {0}" -f $tail) "DarkGray" }
-            # Event 7000 / 7024: Properties[1] is the Win32 error code (or, for 7024, the service-specific exit)
-            if ($e.Id -in 7000,7024 -and $e.Properties.Count -ge 2) {
-                $code = $null
-                try { $code = [int]$e.Properties[1].Value } catch {}
-                if ($code -and $ScmWin32Decode.ContainsKey($code)) {
-                    Line ("        --> Win32 error {0}: {1}" -f $code, $ScmWin32Decode[$code]) "Yellow"
-                    if ($code -eq 2) { $Findings.StaleImagePath = $true }
-                    if ($code -eq 1067) { $Findings.CrashOnStart = $true }
-                    if ($code -eq 5) { $Findings.AclBlock = $true }
-                }
+    // PE header: machine, static imports, delay-loaded imports.
+    public static string[] PeInfo(string path)
+    {
+        byte[] b = File.ReadAllBytes(path);
+        if (b.Length < 0x40 || b[0] != 'M' || b[1] != 'Z') return new string[] { "not a program file", "", "" };
+        int pe = BitConverter.ToInt32(b, 0x3C);
+        if (pe <= 0 || pe + 24 > b.Length || BitConverter.ToUInt32(b, pe) != 0x4550) return new string[] { "not a program file", "", "" };
+        ushort machine = BitConverter.ToUInt16(b, pe + 4);
+        int nsec = BitConverter.ToUInt16(b, pe + 6);
+        int optSize = BitConverter.ToUInt16(b, pe + 20);
+        int opt = pe + 24;
+        ushort magic = BitConverter.ToUInt16(b, opt);
+        int dd = opt + (magic == 0x20B ? 112 : 96);
+        int sec = opt + optSize;
+        string m = machine == 0x8664 ? "x64" : machine == 0x14C ? "x86" : machine == 0xAA64 ? "ARM64" : ("0x" + machine.ToString("X4"));
+        List<string> imp = new List<string>();
+        List<string> dly = new List<string>();
+        uint impRva = BitConverter.ToUInt32(b, dd + 8);
+        int off = RvaToOff(b, sec, nsec, impRva);
+        if (impRva != 0 && off > 0) {
+            for (int i = 0; i < 4096; i++) {
+                int d = off + i * 20;
+                if (d + 20 > b.Length) break;
+                uint nameRva = BitConverter.ToUInt32(b, d + 12);
+                if (nameRva == 0) break;
+                string n = ReadStr(b, RvaToOff(b, sec, nsec, nameRva));
+                if (n != null) imp.Add(n);
             }
         }
-    } else { Line "    (no SCM events mention the service)" "DarkGray" }
-} catch { Line "    (could not read System log: $($_.Exception.Message))" "DarkGray" }
-$ExitDecode = @{
-    "c0000005" = "ACCESS_VIOLATION (in-code crash, bad pointer)"
-    "c0000094" = "INTEGER_DIVIDE_BY_ZERO"
-    "c0000135" = "DLL_NOT_FOUND (missing import DLL - the classic 1067 cause)"
-    "c0000139" = "ENTRYPOINT_NOT_FOUND (DLL version mismatch - imported function gone)"
-    "c0000142" = "DLL_INIT_FAILED (a DLL's DllMain returned FALSE)"
-    "c000007b" = "INVALID_IMAGE_FORMAT (architecture mismatch / corrupt PE)"
-    "c0000374" = "HEAP_CORRUPTION"
-    "c0000409" = "STACK_BUFFER_OVERRUN (/GS) - usually std::terminate"
-    "c0000417" = "INVALID_CRUNTIME_PARAMETER"
-    "c0150002" = "SXS_ACTIVATION_FAILED (manifest / SxS dependency)"
-    "c00000fd" = "STACK_OVERFLOW"
-}
-try {
-    $ae = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$since; Id=1000,1001} -ErrorAction Stop |
-          Where-Object { $_.Message -match "WindowService|HelperService|PiFocus" } | Select-Object -First 8
-    if ($ae) {
-        $Findings.AppCrash = $true
-        foreach ($e in $ae) {
-            $msg = ($e.Message -split "`n")[0].Trim()
-            # find any matching exit code and tag it
-            $tag = ""
-            foreach ($code in $ExitDecode.Keys) {
-                if ($e.Message -match $code) {
-                    $tag = " [$code = $($ExitDecode[$code])]"
-                    if ($code -eq "c0000135") { $Findings.DllLoadCrash = $true }
-                    if ($code -eq "c000007b") { $Findings.ArchMismatch = $true }
-                    if ($code -eq "c0000005") { $Findings.InCodeCrash = $true }
-                    if ($code -eq "c0000139") { $Findings.DllEntryPointMissing = $true }
-                    if ($code -eq "c0150002") { $Findings.SxsFail = $true }
-                    break
-                }
+        uint dRva = BitConverter.ToUInt32(b, dd + 13 * 8);
+        off = RvaToOff(b, sec, nsec, dRva);
+        if (dRva != 0 && off > 0) {
+            for (int i = 0; i < 4096; i++) {
+                int d = off + i * 32;
+                if (d + 32 > b.Length) break;
+                uint nameRva = BitConverter.ToUInt32(b, d + 4);
+                if (nameRva == 0) break;
+                string n = ReadStr(b, RvaToOff(b, sec, nsec, nameRva));
+                if (n != null) dly.Add(n);
             }
-            Line ("    {0}  Id={1}  {2}{3}" -f $e.TimeCreated,$e.Id,$msg,$tag) "Red"
         }
-    } else { Line "    (no Application Error/WER events for PiFocus binaries)" "DarkGray" }
-} catch {}
-
-#============================================================================ 2b
-Section "2b. SERVICE START FAILURE SAFETY NET (1067 / 1053 / load failures)"
-
-# --- Decode the SCM-tracked ExitCode plainly ---
-$WinErrMap = @{
-    1053 = "ERROR_SERVICE_REQUEST_TIMEOUT - didn't report RUNNING within wait hint"
-    1056 = "ERROR_SERVICE_ALREADY_RUNNING"
-    1058 = "ERROR_SERVICE_DISABLED"
-    1064 = "ERROR_EXCEPTION_IN_SERVICE"
-    1066 = "ERROR_SERVICE_SPECIFIC_ERROR"
-    1067 = "ERROR_PROCESS_ABORTED - process terminated unexpectedly (load-time DLL / native crash / std::terminate)"
-    1068 = "ERROR_SERVICE_DEPENDENCY_FAIL"
-    1069 = "ERROR_SERVICE_LOGON_FAILED (account / 'Log on as a service' right)"
-    1075 = "ERROR_SERVICE_DEPENDENCY_DELETED"
-    1077 = "ERROR_SERVICE_NEVER_STARTED (no attempt since boot - benign)"
-    1083 = "ERROR_SERVICE_NOT_IN_EXE - StartServiceCtrlDispatcher never called (--service flag missing?)"
-}
-if ($svc) {
-    $ec  = [int64]$svc.ExitCode
-    $sse = [int64]$svc.ServiceSpecificExitCode
-    if ($ec -ne 0 -and $ec -ne 1077) {
-        $hex = "0x{0:X8}" -f $ec
-        $decoded = if ($WinErrMap.ContainsKey([int]$ec)) { $WinErrMap[[int]$ec] } else { "<no decode>" }
-        if ($ec -eq 1066 -and $sse -ne 0) { $decoded += (" -- service-specific code 0x{0:X}" -f $sse) }
-        Check "Last service ExitCode (decoded)" "FAIL" ("{0} ({1}) - {2}" -f $ec,$hex,$decoded)
-        if ($ec -eq 1067) { $Findings.ExitCode1067 = $true }
-        if ($ec -eq 1083) { $Findings.MissingServiceFlag = $true }
-    } else {
-        Check "Last service ExitCode" "PASS" ("{0}" -f $ec)
+        return new string[] { m, String.Join("|", imp.ToArray()), String.Join("|", dly.ToArray()) };
     }
-}
+    static int RvaToOff(byte[] b, int sec, int nsec, uint rva)
+    {
+        for (int i = 0; i < nsec; i++) {
+            int s = sec + i * 40;
+            if (s + 40 > b.Length) break;
+            uint vs = BitConverter.ToUInt32(b, s + 8), va = BitConverter.ToUInt32(b, s + 12);
+            uint rs = BitConverter.ToUInt32(b, s + 16), raw = BitConverter.ToUInt32(b, s + 20);
+            uint size = Math.Max(vs, rs);
+            if (rva >= va && rva < va + size) return (int)(rva - va + raw);
+        }
+        return -1;
+    }
+    static string ReadStr(byte[] b, int off)
+    {
+        if (off <= 0 || off >= b.Length) return null;
+        int e = off;
+        while (e < b.Length && b[e] != 0 && e - off < 260) e++;
+        return Encoding.ASCII.GetString(b, off, e - off);
+    }
 
-# --- Image File Execution Options (debugger / GFlags hijack) ---
-foreach ($exeName in @("WindowService.exe","HelperService.exe")) {
-    $imgKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$exeName"
-    if (Test-Path $imgKey) {
+    // Signed-in sessions: "id|user|domain|state|lock".
+    public static string[] Sessions()
+    {
+        string[] st = { "Active", "Connected", "ConnectQuery", "Shadow", "Disconnected", "Idle", "Listen", "Reset", "Down", "Init" };
+        List<string> o = new List<string>();
+        IntPtr p; int c;
+        if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out p, out c)) return o.ToArray();
+        int sz = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+        for (int i = 0; i < c; i++) {
+            WTS_SESSION_INFO si = (WTS_SESSION_INFO)Marshal.PtrToStructure(new IntPtr(p.ToInt64() + i * sz), typeof(WTS_SESSION_INFO));
+            if (si.SessionId == 0 || si.SessionId >= 65536) continue;
+            string u = "", dom = "", lk = "unknown";
+            IntPtr b; uint n;
+            if (WTSQuerySessionInformationW(IntPtr.Zero, si.SessionId, 5, out b, out n) && b != IntPtr.Zero) { u = Marshal.PtrToStringUni(b); WTSFreeMemory(b); }
+            if (WTSQuerySessionInformationW(IntPtr.Zero, si.SessionId, 7, out b, out n) && b != IntPtr.Zero) { dom = Marshal.PtrToStringUni(b); WTSFreeMemory(b); }
+            // WTSSessionInfoEx: SessionFlags at offset 16 (0 = locked, 1 = unlocked).
+            if (WTSQuerySessionInformationW(IntPtr.Zero, si.SessionId, 25, out b, out n) && b != IntPtr.Zero) {
+                int f = Marshal.ReadInt32(b, 16); WTSFreeMemory(b);
+                lk = f == 0 ? "locked" : f == 1 ? "unlocked" : "unknown";
+            }
+            string s = (si.State >= 0 && si.State < st.Length) ? st[si.State] : si.State.ToString();
+            o.Add(si.SessionId + "|" + u + "|" + dom + "|" + s + "|" + lk);
+        }
+        WTSFreeMemory(p);
+        return o.ToArray();
+    }
+
+    // Milliseconds since the last keyboard/mouse input in THIS process's session.
+    public static long IdleMs()
+    {
+        LASTINPUTINFO l = new LASTINPUTINFO();
+        l.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref l)) return -1;
+        return (long)unchecked((uint)Environment.TickCount - l.dwTime);
+    }
+
+    // 1 = signaled, 0 = not signaled, negative = -(Win32 error) when it cannot be opened.
+    public static int EventState(string name)
+    {
+        IntPtr h = OpenEventW(0x00100000, false, name);
+        if (h == IntPtr.Zero) return -Marshal.GetLastWin32Error();
+        uint w = WaitForSingleObject(h, 0);
+        CloseHandle(h);
+        return w == 0 ? 1 : 0;
+    }
+    // 1 = exists, negative = -(Win32 error). Never waits on (takes) the mutex.
+    public static int MutexExists(string name)
+    {
+        IntPtr h = OpenMutexW(0x00100000, false, name);
+        if (h == IntPtr.Zero) return -Marshal.GetLastWin32Error();
+        CloseHandle(h);
+        return 1;
+    }
+
+    // One request to the service's named pipe: uint32 LE length + JSON, sent as two writes.
+    public static string Pipe(string name, string json, int timeoutMs)
+    {
         try {
-            $ifeo = Get-ItemProperty $imgKey -ErrorAction Stop
-            $bad = @()
-            if ($ifeo.Debugger)   { $bad += "Debugger='$($ifeo.Debugger)'" }
-            if ($ifeo.GlobalFlag) { $bad += ("GlobalFlag=0x{0:X}" -f $ifeo.GlobalFlag) }
-            if ($bad.Count -gt 0) { $Findings.IfeoHijack = $true; Check "IFEO key on $exeName" "FAIL" ($bad -join ", ") }
-            else                  { Check "IFEO key on $exeName" "WARN" "key present but no debugger/GFlag" }
-        } catch { Check "IFEO key on $exeName" "INFO" "key present but unreadable" }
-    } else { Check "IFEO key on $exeName" "PASS" "absent" }
-}
-
-# --- PE header: confirm WindowService.exe is x64 (matches OS) ---
-function Get-PEMachine { param($Path)
-    try {
-        $fs = [System.IO.File]::OpenRead($Path)
-        $br = New-Object System.IO.BinaryReader($fs)
-        $fs.Position = 0x3C
-        $peOff = $br.ReadInt32()
-        $fs.Position = $peOff
-        $sig = $br.ReadUInt32()                  # 0x00004550 = "PE\0\0"
-        if ($sig -ne 0x4550) { $br.Close(); $fs.Close(); return "<not PE>" }
-        $machine = $br.ReadUInt16()
-        $br.Close(); $fs.Close()
-        switch ($machine) {
-            0x8664 { "x64" }
-            0x014C { "x86" }
-            0xAA64 { "ARM64" }
-            default { "0x{0:X4}" -f $machine }
+            using (NamedPipeClientStream p = new NamedPipeClientStream(".", name, PipeDirection.InOut)) {
+                p.Connect(timeoutMs);
+                byte[] body = Encoding.UTF8.GetBytes(json);
+                p.Write(BitConverter.GetBytes((uint)body.Length), 0, 4); p.Flush();
+                p.Write(body, 0, body.Length); p.Flush();
+                byte[] hdr = ReadExact(p, 4, timeoutMs);
+                int len = (int)BitConverter.ToUInt32(hdr, 0);
+                if (len <= 0 || len > 1048576) return "ERR|implausible reply length " + len;
+                return "OK|" + Encoding.UTF8.GetString(ReadExact(p, len, timeoutMs));
+            }
+        } catch (Exception e) { return "ERR|" + e.GetType().Name + ": " + e.Message; }
+    }
+    static byte[] ReadExact(Stream s, int n, int timeoutMs)
+    {
+        byte[] buf = new byte[n]; int got = 0;
+        while (got < n) {
+            IAsyncResult ar = s.BeginRead(buf, got, n - got, null, null);
+            if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) throw new TimeoutException("no reply within " + timeoutMs + " ms");
+            int r = s.EndRead(ar);
+            if (r <= 0) throw new IOException("pipe closed after " + got + " of " + n + " bytes");
+            got += r;
         }
-    } catch { return "<read fail>" }
-}
-if ($Findings.AgentExe) {
-    $mach   = Get-PEMachine $AgentExe
-    $osArch = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).OSArchitecture
-    $is64   = ($osArch -match "64")
-    $ok     = ($mach -eq "x64" -and $is64) -or ($mach -eq "x86")   # x86 still runs on x64
-    if (-not $ok) { $Findings.ArchMismatch = $true }
-    $st = if ($ok) { "PASS" } else { "FAIL" }
-    Check "WindowService.exe architecture" $st ("PE={0}, OS={1}" -f $mach,$osArch)
-}
+        return buf;
+    }
 
-# --- Authenticode signature (WDAC / Code Integrity policies block unsigned) ---
-if ($Findings.AgentExe) {
-    try {
-        $sig = Get-AuthenticodeSignature -FilePath $AgentExe -ErrorAction Stop
-        $sub = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "<none>" }
-        $st = switch ($sig.Status) { "Valid" {"PASS"} "NotSigned" {"WARN"} default {"WARN"} }
-        Check "WindowService.exe signature" $st ("{0} | {1}" -f $sig.Status,$sub)
-    } catch { Check "WindowService.exe signature" "INFO" $_.Exception.Message }
-}
-
-# --- ACL: SYSTEM must be able to Read+Execute the binary ---
-if ($Findings.AgentExe) {
-    try {
-        $acl = Get-Acl -Path $AgentExe -ErrorAction Stop
-        $sysAllow = $acl.Access | Where-Object {
-            $_.IdentityReference -match "SYSTEM|S-1-5-18|BUILTIN\\Administrators|S-1-5-32-544" -and
-            $_.AccessControlType -eq "Allow" -and
-            ($_.FileSystemRights -match "FullControl|Modify|ReadAndExecute|Read")
+    // Decrypt the device key (DPAPI, user scope) as the signed-in user: directly when
+    // this script runs as that user, by impersonation when it runs as SYSTEM.
+    public static string Unprotect(byte[] blob, string entropy, out string how)
+    {
+        byte[] ent = Encoding.ASCII.GetBytes(entropy);
+        how = "";
+        try {
+            byte[] p = ProtectedData.Unprotect(blob, ent, DataProtectionScope.CurrentUser);
+            how = "as the user running this script";
+            return Encoding.UTF8.GetString(p);
+        } catch (Exception e1) { how = "not as this account (" + e1.Message.Trim() + ")"; }
+        uint s = WTSGetActiveConsoleSessionId();
+        IntPtr tok;
+        if (s == 0xFFFFFFFF || !WTSQueryUserToken(s, out tok)) {
+            how += "; no access to the signed-in user's keys (Win32 " + Marshal.GetLastWin32Error() + "; only SYSTEM or that user can read them)";
+            return null;
         }
-        if ($sysAllow) { Check "ACL grants SYSTEM read+execute" "PASS" }
-        else { $Findings.AclBlock = $true; Check "ACL grants SYSTEM read+execute" "FAIL" "no Allow ACE for SYSTEM/Administrators - service start will hit access denied" }
-    } catch { Check "ACL grants SYSTEM read+execute" "INFO" $_.Exception.Message }
+        try {
+            using (WindowsImpersonationContext ctx = WindowsIdentity.Impersonate(tok)) {
+                byte[] p = ProtectedData.Unprotect(blob, ent, DataProtectionScope.CurrentUser);
+                how = "as the signed-in user (impersonated)";
+                return Encoding.UTF8.GetString(p);
+            }
+        } catch (Exception e2) { how += "; impersonated: " + e2.Message.Trim(); return null; }
+        finally { CloseHandle(tok); }
+    }
+
+    // TCP + TLS: [ok, connectMs, protocol, subject, issuer, notAfter, chain, error, ip]
+    public static string[] Tls(string host, int port, int timeoutMs)
+    {
+        string[] r = new string[9];
+        r[0] = "0";
+        Stopwatch sw = Stopwatch.StartNew();
+        try {
+            using (TcpClient c = new TcpClient()) {
+                IAsyncResult ar = c.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) { r[7] = "TCP connect timed out after " + timeoutMs + " ms"; return r; }
+                c.EndConnect(ar);
+                r[1] = sw.ElapsedMilliseconds.ToString();
+                r[8] = ((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString();
+                X509Certificate2 got = null; string chainInfo = "";
+                RemoteCertificateValidationCallback cb = delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors) {
+                    if (cert != null) got = new X509Certificate2(cert);
+                    StringBuilder sb = new StringBuilder(errors.ToString());
+                    if (chain != null) foreach (X509ChainStatus cs in chain.ChainStatus) sb.Append("; " + cs.Status + " " + cs.StatusInformation.Trim());
+                    chainInfo = sb.ToString();
+                    return true;
+                };
+                using (SslStream ssl = new SslStream(c.GetStream(), false, cb)) {
+                    ssl.ReadTimeout = timeoutMs; ssl.WriteTimeout = timeoutMs;
+                    ssl.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
+                    r[2] = ssl.SslProtocol.ToString();
+                    if (got != null) { r[3] = got.Subject; r[4] = got.Issuer; r[5] = got.NotAfter.ToString("yyyy-MM-dd"); }
+                    r[6] = chainInfo;
+                    r[0] = "1";
+                }
+            }
+        } catch (Exception e) {
+            StringBuilder sb = new StringBuilder();
+            Exception x = e;
+            while (x != null) {
+                if (sb.Length > 0) sb.Append(" -> ");
+                SocketException se = x as SocketException;
+                sb.Append(se != null ? ("socket error " + se.ErrorCode + ": " + se.Message) : x.Message);
+                x = x.InnerException;
+            }
+            r[7] = sb.ToString();
+        }
+        return r;
+    }
+
+    // HTTPS GET: [status, statusText or error, body (first 4 KB), ms, Date header]
+    public static string[] Http(string url, string token, string proxy, int timeoutMs)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        try {
+            ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+            HttpWebRequest q = (HttpWebRequest)WebRequest.Create(url);
+            q.Method = "GET"; q.Timeout = timeoutMs; q.ReadWriteTimeout = timeoutMs; q.AllowAutoRedirect = false;
+            q.UserAgent = "PiFocus-diagnose";
+            if (proxy == null || proxy == "" || proxy == "direct") q.Proxy = null;
+            else if (proxy == "system") q.Proxy = WebRequest.GetSystemWebProxy();
+            else q.Proxy = new WebProxy(proxy);
+            if (!String.IsNullOrEmpty(token)) q.Headers.Add("xx-device-token", token);
+            HttpWebResponse resp = null;
+            try { resp = (HttpWebResponse)q.GetResponse(); }
+            catch (WebException we) {
+                resp = we.Response as HttpWebResponse;
+                if (resp == null) return new string[] { "0", we.Status.ToString() + ": " + Flat(we), "", sw.ElapsedMilliseconds.ToString(), "" };
+            }
+            using (resp) {
+                string body = "";
+                using (StreamReader rd = new StreamReader(resp.GetResponseStream())) { body = rd.ReadToEnd(); }
+                if (body.Length > 4096) body = body.Substring(0, 4096);
+                return new string[] { ((int)resp.StatusCode).ToString(), resp.StatusDescription, body,
+                                      sw.ElapsedMilliseconds.ToString(), resp.Headers["Date"] ?? "" };
+            }
+        } catch (Exception e) { return new string[] { "0", Flat(e), "", sw.ElapsedMilliseconds.ToString(), "" }; }
+    }
+    static string Flat(Exception e)
+    {
+        StringBuilder sb = new StringBuilder();
+        while (e != null) { if (sb.Length > 0) sb.Append(" -> "); sb.Append(e.Message); e = e.InnerException; }
+        return sb.ToString();
+    }
 }
-
-# --- Defender threat history mentioning our binaries (AV quarantine cases) ---
-try {
-    if (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) {
-        $threats = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object { $_.Resources -match "WindowService\.exe|HelperService\.exe|PiFocus|pi-focus-business" })
-        if ($threats.Count -gt 0) {
-            $Findings.DefenderQuarantine = $true
-            $last = $threats | Sort-Object InitialDetectionTime -Descending | Select-Object -First 1
-            Check "Defender threats vs PiFocus binaries" "FAIL" ("{0} detection(s); last @ {1}" -f $threats.Count,$last.InitialDetectionTime)
-        } else { Check "Defender threats vs PiFocus binaries" "PASS" "none" }
-    } else { Check "Defender threats vs PiFocus binaries" "INFO" "Get-MpThreatDetection not available (no Defender PS module)" }
-} catch { Check "Defender threats vs PiFocus binaries" "INFO" $_.Exception.Message }
-
-# --- ASR rule count (block-mode rules can stop launches) ---
-try {
-    $mp = Get-MpPreference -ErrorAction Stop
-    if ($mp.AttackSurfaceReductionRules_Ids) {
-        $cnt = ($mp.AttackSurfaceReductionRules_Ids | Measure-Object).Count
-        Check "ASR rules configured" "INFO" ("$cnt rule(s) - if a Block rule fires, check Event log 'Microsoft-Windows-Windows Defender/Operational'")
-    } else { Check "ASR rules configured" "PASS" "none" }
-} catch {}
-
-# --- Service dependencies (1068 cause) ---
-if ($svc -and $svc.PSObject.Properties['Name'] -and $svc.PathName) {
+'@
+if ($script:LangMode -eq 'FullLanguage') {
     try {
-        $dep = (Get-Service $ServiceName -ErrorAction Stop).ServicesDependedOn
-        if ($dep -and $dep.Count -gt 0) {
-            $unhealthy = @($dep | Where-Object { $_.Status -ne "Running" })
-            if ($unhealthy.Count -gt 0) {
-                $Findings.DepFail = $true
-                Check "Service dependencies" "FAIL" ("not running: " + (($unhealthy | ForEach-Object { $_.Name }) -join ", "))
-            } else { Check "Service dependencies" "PASS" (($dep | ForEach-Object { $_.Name }) -join ", ") }
-        } else { Check "Service dependencies" "PASS" "none" }
-    } catch { Check "Service dependencies" "INFO" $_.Exception.Message }
+        if (-not ('PFDiag' -as [type])) { Add-Type -TypeDefinition $NativeCode -ReferencedAssemblies 'System.Security' -ErrorAction Stop }
+        $script:Native = $true
+    } catch { Add-Gap ('Windows API helper could not be compiled: ' + $_.Exception.Message) }
+} else {
+    Add-Gap ('PowerShell runs in ' + $script:LangMode + ' (usually an App Control policy that does not trust this script). Checks that need Windows APIs were skipped: file load test, DLL imports, named pipe, device-key check with the backend, TLS details.')
 }
 
-#============================================================================ 2c
-Section "2c. WINDOWS ERROR REPORTING (WER) crashes for PiFocus binaries"
-# WER records every native crash by LocalSystem services into ProgramData\...\WER\.
-# This is gold when debugLogs is missing (== service crashed before our logger
-# could even init - e.g. CRT version skew or a static initializer).
-$WerRoots = @(
-    "C:\ProgramData\Microsoft\Windows\WER\ReportQueue",
-    "C:\ProgramData\Microsoft\Windows\WER\ReportArchive"
+# Fast JSON for the agent logs (falls back to ConvertFrom-Json).
+$script:Json = $null
+if ($script:LangMode -eq 'FullLanguage') {
+    try { Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop; $script:Json = New-Object System.Web.Script.Serialization.JavaScriptSerializer; $script:Json.MaxJsonLength = 67108864 } catch {}
+}
+function ConvertFrom-JsonText { param([string]$Text)
+    if ($script:Json) { try { return $script:Json.DeserializeObject($Text) } catch { return $null } }
+    try { return ($Text | ConvertFrom-Json -ErrorAction Stop) } catch { return $null }
+}
+
+#==============================================================================
+# Error codes: decoded by Windows, classified by what they mean
+#==============================================================================
+$script:CodeText = @{}
+function ConvertTo-Code { param($V)
+    if ($null -eq $V) { return $null }
+    $s = ([string]$V).Trim()
+    if ($s -match '^%%(\d+)$') { return [long]$matches[1] }
+    if ($s -match '^0[xX]([0-9a-fA-F]{1,8})$') { return (ConvertFrom-Hex $matches[1]) }
+    if ($s -match '^-?\d{1,11}$') { $n = [long]$s; if ($n -lt 0) { $n += 4294967296L }; return $n }
+    return $null
+}
+function Get-CodeText { param($V)
+    $n = ConvertTo-Code $V
+    if ($null -eq $n) { return [string]$V }
+    if ($script:CodeText.ContainsKey($n)) { return $script:CodeText[$n] }
+    $msg = $null
+    if ($script:Native) {
+        try {
+            if ($n -ge 12000 -and $n -le 12999) { $msg = [PFDiag]::Message([uint32]$n, 'winhttp.dll') }
+            if (-not $msg -and ($n -band 0xC0000000L) -eq 0xC0000000L) { $msg = [PFDiag]::Message([uint32]$n, 'ntdll.dll') }
+            if (-not $msg -and ($n -band 0xFFFF0000L) -eq 0x80070000L) { $msg = [PFDiag]::Message([uint32]($n -band 0xFFFFL), $null) }
+            if (-not $msg) { $msg = [PFDiag]::Message([uint32]$n, $null) }
+            if (-not $msg -and ($n -band 0xC0000000L) -eq 0x40000000L) { $msg = [PFDiag]::Message([uint32]$n, 'ntdll.dll') }
+        } catch {}
+    } elseif ($n -lt 65536) {
+        try { $o = @(& net.exe helpmsg $n 2>$null | Where-Object { $_ -and $_.Trim() }); if ($o.Count -gt 0) { $msg = ([string]$o[0]).Trim() } } catch {}
+    }
+    if (-not $msg -and $n -eq 0xE06D7363L) { $msg = 'Unhandled C++ exception (a throw that nothing caught).' }
+    if (-not $msg -and $n -ge 100 -and $n -le 599) { $msg = $null }
+    $txt = if ($n -lt 65536) { '{0} (0x{1:X})' -f $n, $n } else { '0x{0:X8}' -f $n }
+    if ($msg) { $txt = $txt + ' ' + ($msg -replace '%\d', '...') }
+    $script:CodeText[$n] = $txt
+    return $txt
+}
+# Codes inside free text: %%4551, 0xC0000005, "error 1067", "win32=12007".
+function Find-Codes { param([string]$Text)
+    $out = @()
+    if (-not $Text) { return $out }
+    foreach ($m in [regex]::Matches($Text, '%%(\d{1,6})')) { $out += [long]$m.Groups[1].Value }
+    foreach ($m in [regex]::Matches($Text, '\b0[xX]([0-9a-fA-F]{8})\b')) { $out += (ConvertFrom-Hex $m.Groups[1].Value) }
+    foreach ($m in [regex]::Matches($Text, '(?i)\b(?:error|err|win32|gle|lasterror|last error|exit ?code|code|status|hresult|hr)\s*(?:code)?\s*[=:]?\s*(-?\d{1,10})\b')) {
+        $n = [long]$m.Groups[1].Value
+        if ($n -lt 0) { $n += 4294967296L }
+        if ($n -ne 0) { $out += $n }
+    }
+    return @($out | Select-Object -Unique)
+}
+function Expand-Codes { param($Nums)
+    $all = @()
+    foreach ($n in @($Nums)) {
+        if ($null -eq $n) { continue }
+        $all += [long]$n
+        if (([long]$n -band 0xFFFF0000L) -eq 0x80070000L) { $all += ([long]$n -band 0xFFFFL) }
+    }
+    return @($all | Select-Object -Unique)
+}
+
+# What a problem MEANS, from its codes first and its words second. Ordered.
+$script:Classes = @(
+    @{ C = 'policy-block';  Codes = @(1260, 4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582, 4583, 577, 0xC0000428L, 0xC0E90002L, 0xC000035FL)
+       Rx = '(?i)application control|applocker|code integrity|smart app control|software restriction|blocked by (your )?(system administrator|group policy|policy)|did not meet the .*signing|signing level requirements' },
+    @{ C = 'av-block';      Codes = @(225, 226, 0xC0000906L)
+       Rx = '(?i)\bvirus\b|malware|quarantin|potentially unwanted|threat (was )?(detected|found)|operation did not complete successfully because the file contains' },
+    @{ C = 'file-missing';  Codes = @(2, 3, 126, 0xC0000135L, 0xC0000034L, 0xC000003AL)
+       Rx = '(?i)cannot find the (file|path) specified|specified module could not be found|dll was not found|system cannot find' },
+    @{ C = 'access-denied'; Codes = @(5, 0xC0000022L)
+       Rx = '(?i)access (is )?denied' },
+    @{ C = 'bad-image';     Codes = @(193, 216, 14001, 0xC000007BL, 0xC0000139L, 0xC0150002L, 0xC0000142L)
+       Rx = '(?i)not a valid win32 application|side-by-side configuration|procedure entry point|invalid image|application was unable to start correctly' },
+    @{ C = 'disabled';      Codes = @(1058); Rx = '(?i)service (is|has been) disabled' },
+    @{ C = 'logon-failed';  Codes = @(1069, 1385); Rx = '(?i)logon failure' },
+    @{ C = 'start-timeout'; Codes = @(1053); Rx = '(?i)did not respond to the start or control request in a timely fashion|timeout .* waiting for the .* service to connect' },
+    @{ C = 'crash';         Codes = @(1067, 0xC0000005L, 0xC0000409L, 0xC0000374L, 0xC00000FDL, 0xE06D7363L, 0xC0000094L, 0xC000001DL, 0xC0000602L, 0x80000003L)
+       Rx = '(?i)terminated unexpectedly|faulting application|stopped working|access violation|crash' },
+    @{ C = 'dns';           Codes = @(12007, 11001, 11004, 9003, 12006)
+       Rx = '(?i)name not resolved|no such host|could not be resolved|name resolution|host not found' },
+    @{ C = 'proxy';         Codes = @(407, 12180, 12166, 12165)
+       Rx = '(?i)proxy' },
+    @{ C = 'tls';           Codes = @(12175, 12157, 12057, 12045, 12038, 12037, 12044, 12169, 0x80090325L, 0x80090327L, 0x80090302L, 0x8009030EL)
+       Rx = '(?i)secure channel|ssl|tls|certificate|trust relationship' },
+    @{ C = 'connect';       Codes = @(12029, 12002, 12030, 12031, 12152, 10060, 10061, 10065, 10051, 10054, 1225)
+       Rx = '(?i)connection (with the server could not be established|refused|timed out|was (forcibly )?(closed|reset|terminated))|unable to connect|could not connect|operation timed out' }
 )
-function Read-WerReport { param($Path)
-    try {
-        $bytes = [System.IO.File]::ReadAllBytes($Path)
-        $offset = 0
-        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { $offset = 2 }
-        $text = [System.Text.Encoding]::Unicode.GetString($bytes, $offset, $bytes.Length - $offset)
-        $h = @{}
-        foreach ($ln in ($text -split "[`r`n]+")) {
-            if ($ln -match "^([^=]+)=(.*)$") { $h[$matches[1].Trim()] = $matches[2].Trim() }
-        }
-        # Build a Sig.Name -> Sig.Value lookup. The Sig[N] INDEX is not stable
-        # across Windows builds, but the Name strings are - so we look up by
-        # name (e.g. "Exception Code") and avoid the swapped-output bug.
-        $byName = @{}
-        for ($i = 0; $i -lt 40; $i++) {
-            $nk = "Sig[$i].Name"; $vk = "Sig[$i].Value"
-            if ($h.ContainsKey($nk) -and $h.ContainsKey($vk)) { $byName[$h[$nk]] = $h[$vk] }
-        }
-        return @{ Raw = $h; ByName = $byName }
-    } catch { return $null }
+function Get-Class { param($Nums, [string]$Text)
+    $codes = Expand-Codes $Nums
+    foreach ($c in $script:Classes) { foreach ($n in $codes) { if ($c.Codes -contains $n) { return $c.C } } }
+    if ($Text) { foreach ($c in $script:Classes) { if ($Text -match $c.Rx) { return $c.C } } }
+    return ''
 }
 
-$werHits = @()
-foreach ($root in $WerRoots) {
-    if (-not (Test-Path $root)) { continue }
-    foreach ($pat in @("AppCrash_WindowService*","AppCrash_HelperService*")) {
-        $dirs = @(Get-ChildItem $root -Filter $pat -Directory -ErrorAction SilentlyContinue)
+#==============================================================================
+# Evidence store
+#==============================================================================
+# One problem signal. Same Key = same problem seen again: counted, first/last kept.
+function Add-Item {
+    param([string]$Env = '*', [string]$Stage = 'other', [int]$Sev = 2, [string]$Source, [string]$Text,
+          $Time, [string]$Key, $Codes, [string]$Class, [string]$Detail, [int]$Count = 1)
+    $Text = Hide-Secrets $Text
+    if (-not $Key) { $Key = $Env + '|' + $Stage + '|' + $Source + '|' + (Get-Template $Text) }
+    $Time = To-Date $Time
+    $it = $script:ItemIdx[$Key]
+    if ($it) {
+        $it.Count += $Count
+        if ($Sev -gt $it.Sev) { $it.Sev = $Sev }
+        if ($Time) {
+            if (-not $it.First -or $Time -lt $it.First) { $it.First = $Time }
+            if (-not $it.Last -or $Time -ge $it.Last) { $it.Last = $Time; $it.Text = $Text; if ($Detail) { $it.Detail = Hide-Secrets $Detail } }
+        }
+        return
+    }
+    $nums = @(Expand-Codes (@($Codes) + @(Find-Codes $Text)))
+    if (-not $Class) { $Class = Get-Class $nums $Text }
+    $it = @{
+        Env = $Env; Stage = $Stage; Sev = $Sev; Source = $Source; Text = $Text; Count = $Count
+        First = $Time; Last = $Time; Codes = $nums; Class = $Class; Detail = (Hide-Secrets $Detail); Key = $Key; Recovered = $null
+    }
+    $script:ItemIdx[$Key] = $it
+    $script:Items += $it
+}
+function Add-Change { param($Time, [string]$Env = '*', [string]$Kind, [string]$Text)
+    $Time = To-Date $Time
+    if (-not $Time) { return }
+    $script:Changes += @{ Time = $Time; Env = $Env; Kind = $Kind; Text = (Hide-Secrets $Text) }
+}
+function Get-EnvOf { param([string]$Text, [string]$Default = '*')
+    if (-not $Text) { return $Default }
+    if ($Text -match $script:StageRx) { return 'stage' }
+    if ($Text -match $script:OurRx) { return 'prod' }
+    return $Default
+}
+function Format-ItemLine { param($It)
+    $when = if ($It.First -and $It.Last -and $It.First -ne $It.Last) { '{0} .. {1}' -f (Fmt-Time $It.First), (Fmt-Time $It.Last) } else { Fmt-Time $It.Last }
+    $cnt = if ($It.Count -gt 1) { ' x' + $It.Count } else { '' }
+    return ('{0}{1} [{2}]: {3}' -f $It.Source, $cnt, $when, (Short $It.Text 300))
+}
+
+#==============================================================================
+# 1. DEVICE
+#==============================================================================
+Write-Host ''
+Write-Host ('PiFocus diagnose ' + $script:ScriptVersion + ' - collecting (this takes 1 to 3 minutes)') -ForegroundColor Cyan
+
+Step 'Device and Windows' {
+    $Dev.Computer = $env:COMPUTERNAME
+    $Dev.UtcOffset = (Get-Date).ToString('zzz')
+    try { $Dev.TimeZone = (Get-TimeZone).Id } catch {}
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    $Dev.OS = '{0} {1} (build {2})' -f $os.Caption, $os.OSArchitecture, $os.BuildNumber
+    $Dev.LastBoot = $os.LastBootUpTime
+    try { $cs = Get-CimInstance Win32_ComputerSystem; $Dev.Model = ('{0} {1}' -f $cs.Manufacturer, $cs.Model).Trim(); $Dev.CsUser = $cs.UserName } catch {}
+    $Dev.PSVersion = $PSVersionTable.PSVersion.ToString()
+    $Dev.LangMode = $script:LangMode
+    $w = @(& whoami.exe /user /fo csv /nh 2>$null)
+    if ($w.Count -gt 0 -and $w[0] -match '^"([^"]*)","([^"]*)"') { $Dev.RunAs = $matches[1]; $Dev.RunAsSid = $matches[2] }
+    $g = (& whoami.exe /groups /fo csv /nh 2>$null) -join "`n"
+    $Dev.IsSystem = ($Dev.RunAsSid -eq 'S-1-5-18')
+    $Dev.Elevated = $Dev.IsSystem -or ($g -match 'S-1-16-12288|S-1-16-16384')
+    $Dev.OwnSession = (Get-Process -Id $PID).SessionId
+    try { $c = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"; $Dev.FreeGB = Round1 ($c.FreeSpace / 1GB) } catch {}
+}
+
+Step 'Signed-in users and sessions' {
+    $Dev.Sessions = @()
+    $Dev.ConsoleSession = $null
+    if ($script:Native) {
+        $cs = [long][PFDiag]::WTSGetActiveConsoleSessionId()
+        if ($cs -ne 4294967295L) { $Dev.ConsoleSession = [int]$cs }
+        foreach ($s in [PFDiag]::Sessions()) {
+            $p = $s -split '\|'
+            $Dev.Sessions += @{ Id = [int]$p[0]; User = $p[1]; Domain = $p[2]; State = $p[3]; Lock = $p[4] }
+        }
+    } else {
+        foreach ($l in @(& quser.exe 2>$null | Select-Object -Skip 1)) {
+            if ($l -match '^\s*>?(\S+)\s+(\S*)\s+(\d+)\s+(\S+)') {
+                $Dev.Sessions += @{ Id = [int]$matches[3]; User = $matches[1]; Domain = ''; State = $matches[4]; Lock = 'unknown' }
+                if ($matches[2] -eq 'console') { $Dev.ConsoleSession = [int]$matches[3] }
+            }
+        }
+    }
+    $con = @($Dev.Sessions | Where-Object { $_.Id -eq $Dev.ConsoleSession -and $_.User }) | Select-Object -First 1
+    if ($con) {
+        $Dev.ConsoleUser = if ($con.Domain) { $con.Domain + '\' + $con.User } else { $con.User }
+        $Dev.ConsoleLock = $con.Lock
+    }
+    # SID of the person at the console: owner of explorer.exe in that session.
+    try {
+        $ex = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object { $_.SessionId -eq $Dev.ConsoleSession }) | Select-Object -First 1
+        if ($ex) { $r = Invoke-CimMethod -InputObject $ex -MethodName GetOwnerSid; if ($r.Sid) { $Dev.ConsoleSid = $r.Sid } }
+    } catch {}
+    if ($script:Native -and $Dev.OwnSession -eq $Dev.ConsoleSession) {
+        $ms = [PFDiag]::IdleMs()
+        if ($ms -ge 0) { $Dev.IdleMin = Round1 ($ms / 60000) }
+    }
+}
+
+Step 'User profiles' {
+    $Dev.Profiles = @(Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special -and $_.LocalPath } | ForEach-Object {
+        @{ Sid = $_.SID; Path = $_.LocalPath; Loaded = $_.Loaded; Status = [int]$_.Status; LastUse = $_.LastUseTime } })
+    if ($Dev.ConsoleSid) {
+        $p = @($Dev.Profiles | Where-Object { $_.Sid -eq $Dev.ConsoleSid }) | Select-Object -First 1
+        if ($p) {
+            $Dev.ConsoleProfile = $p.Path
+            $Dev.TempProfile = (($p.Status -band 1) -ne 0) -or ($p.Path -match '\\TEMP(\.[^\\]+)?$')
+            $Dev.CorruptProfile = (($p.Status -band 8) -ne 0)
+        }
+    }
+}
+
+Step 'Enrollment and device identity' {
+    $ds = @(& dsregcmd.exe /status 2>$null)
+    foreach ($k in 'AzureAdJoined', 'DomainJoined', 'WorkplaceJoined', 'TenantName', 'MdmUrl') {
+        $m = $ds | Select-String ('^\s*' + $k + '\s*:\s*(.+)$') | Select-Object -First 1
+        if ($m) { $Dev[$k] = $m.Matches[0].Groups[1].Value.Trim() }
+    }
+    try {
+        foreach ($ek in Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction Stop) {
+            $p = Get-ItemProperty -LiteralPath $ek.PSPath -ErrorAction SilentlyContinue
+            if ($p.ProviderID -eq 'MS DM Server' -and $p.DeviceClientId -and -not $Dev.IntuneDmId) { $Dev.IntuneDmId = [string]$p.DeviceClientId }
+            $dm = Join-Path $ek.PSPath 'DMClient\MS DM Server'
+            if (Test-Path -LiteralPath $dm) {
+                $v = (Get-ItemProperty -LiteralPath $dm -Name EntDMID -ErrorAction SilentlyContinue).EntDMID
+                if ($v -and -not $Dev.EntDmid) { $Dev.EntDmid = ([string]$v).ToUpper() }
+            }
+        }
+    } catch {}
+    try { $Dev.Serial = ([string](Get-CimInstance Win32_BIOS).SerialNumber).Trim() } catch {}
+    $Dev.SerialPlaceholder = (-not $Dev.Serial) -or ($Dev.Serial -match '^(?i:default string|to be filled.*|none|n/?a|unknown|system serial number|0+|chassis serial number|not applicable|invalid)$')
+    try { $Dev.MachineGuid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid).MachineGuid } catch {}
+    $Dev.ImePresent = Test-Path 'C:\ProgramData\Microsoft\IntuneManagementExtension\Logs'
+}
+
+Step 'Pending restart' {
+    $pf = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+    # Files Windows will replace or delete at the next restart. Update leftovers in
+    # TEMP (the installer's old-install copies) are expected and not listed.
+    $Dev.PendingOurFiles = @($pf | Where-Object { $_ -and $_ -match $script:OurRx } | ForEach-Object { $_ -replace '^\*?\d*\\\?\?\\', '' } |
+                             Where-Object { $_ -notmatch '(?i)\\Temp\\|\\old-install\\' } | Select-Object -Unique)
+    $Dev.RebootPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+                       (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+}
+
+#==============================================================================
+# 2. PER ENVIRONMENT: install, service, files, processes, registry, IPC
+#==============================================================================
+function Test-ImportFound { param([string]$Dll, [string]$Dir)
+    if ($Dll -match '^(?i)(api|ext)-ms-') { return $true }
+    foreach ($d in @($Dir, (Join-Path $env:WINDIR 'System32'), $env:WINDIR)) {
+        if ($d -and (Test-Path -LiteralPath (Join-Path $d $Dll))) { return $true }
+    }
+    return $false
+}
+function Get-FileFacts { param([string]$Path)
+    $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $o = @{ Name = $fi.Name; Dir = $fi.DirectoryName; Path = $fi.FullName; Size = $fi.Length; Written = $fi.LastWriteTime
+                     Version = $fi.VersionInfo.FileVersion; Sha256 = ''; Sig = ''; Signer = ''; Timestamped = $false
+                     Machine = ''; Imports = @(); Delay = @(); Missing = @(); Zone = '' }
+    try { $o.Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } catch {}
+    if (-not $o.Sha256) {   # Get-FileHash cannot run in Constrained Language; certutil can
+        try {
+            $hl = @(& certutil.exe -hashfile $Path SHA256 2>$null | Where-Object { $_ -match '^\s*([0-9a-fA-F]{2}\s?){32}\s*$' } | Select-Object -First 1)
+            if ($hl.Count -gt 0) { $o.Sha256 = ([string]$hl[0] -replace '\s', '').ToUpper() }
+        } catch {}
+    }
+    if ($fi.Extension -match '^\.(exe|dll)$') {
+        try {
+            $s = Get-AuthenticodeSignature -LiteralPath $Path
+            $o.Sig = [string]$s.Status
+            if ($s.SignerCertificate) { $o.Signer = ($s.SignerCertificate.Subject -replace '^CN="?([^",]+)"?.*$', '$1') }
+            $o.Timestamped = [bool]$s.TimeStamperCertificate
+        } catch { $o.Sig = 'unreadable' }
+        if ($script:Native) {
+            try {
+                $pe = [PFDiag]::PeInfo($Path)
+                $o.Machine = $pe[0]
+                $o.Imports = @($pe[1] -split '\|' | Where-Object { $_ })
+                $o.Delay = @($pe[2] -split '\|' | Where-Object { $_ })
+                $o.Missing = @($o.Imports | Where-Object { -not (Test-ImportFound $_ $fi.DirectoryName) })
+            } catch { $o.Machine = 'unreadable: ' + $_.Exception.Message }
+        }
+        try {
+            if (-not (Get-Item -LiteralPath $Path -Stream * -ErrorAction SilentlyContinue | Where-Object { $_.Stream -eq 'Zone.Identifier' })) { throw 'no zone' }
+            $z = Get-Content -LiteralPath $Path -Stream Zone.Identifier -ErrorAction SilentlyContinue
+            $zid = ($z | Select-String 'ZoneId=(\d)').Matches
+            if ($zid) { $o.Zone = 'ZoneId=' + $zid[0].Groups[1].Value }
+        } catch {}
+    }
+    return $o
+}
+
+foreach ($e in $script:Envs) {
+    $e.F = @{}
+    $EF = $e.F
+    Step ($e.Name + ': installation and service') {
+        $EF.SvcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $e.Service
+        $EF.HasSvc = Test-Path -LiteralPath $EF.SvcKey
+        $EF.AppInstalls = @()
+        foreach ($p in $Dev.Profiles) {
+            $exe = Join-Path $p.Path ('AppData\Local\Programs\' + $e.AppDirName + '\' + $e.AppExe)
+            if (Test-Path -LiteralPath $exe) {
+                $fi = Get-Item -LiteralPath $exe
+                $EF.AppInstalls += @{ Profile = $p.Path; Sid = $p.Sid; Exe = $exe; Version = $fi.VersionInfo.FileVersion; Written = $fi.LastWriteTime }
+            }
+        }
+        if ($EF.HasSvc) {
+            $rk = Get-ItemProperty -LiteralPath $EF.SvcKey
+            $EF.ImagePath = [string]$rk.ImagePath
+            $EF.StartValue = $rk.Start
+            $EF.Delayed = $rk.DelayedAutostart
+            $EF.Account = $rk.ObjectName
+            $EF.DependOn = @($rk.DependOnService)
+            $ip = $EF.ImagePath -replace '(?i)%SystemRoot%', $env:SystemRoot -replace '(?i)%ProgramFiles%', $env:ProgramFiles
+            if ($ip -match '^\s*"([^"]+)"') { $EF.SvcExe = $matches[1] } elseif ($ip -match '^\s*(\S+?\.exe)\b') { $EF.SvcExe = $matches[1] }
+            $EF.SvcExeExists = [bool]($EF.SvcExe -and (Test-Path -LiteralPath $EF.SvcExe))
+            $EF.HasServiceFlag = ($EF.ImagePath -match '--service')
+            $w = Get-CimInstance Win32_Service -Filter ("Name='" + $e.Service + "'")
+            if ($w) {
+                $EF.State = [string]$w.State; $EF.SvcPid = [int]$w.ProcessId; $EF.ExitCode = [long]$w.ExitCode
+                $EF.SpecificExit = [long]$w.ServiceSpecificExitCode; $EF.StartMode = [string]$w.StartMode; $EF.DisplayName = [string]$w.DisplayName
+                if ($EF.SvcPid -gt 0) { try { $EF.SvcStarted = (Get-Process -Id $EF.SvcPid -ErrorAction Stop).StartTime } catch {} }
+            }
+            $EF.Sddl = ((& sc.exe sdshow $e.Service 2>$null) | Where-Object { $_ -match 'D:' }) -join ''
+            $EF.Failure = ((& sc.exe qfailure $e.Service 2>$null) | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^\[SC\]' }) -join ' | '
+            if ($EF.SvcExe -and $EF.SvcExe.ToLower().StartsWith($e.InstallDir.ToLower())) { $EF.Topology = 'install.ps1 (Intune or by hand) in ' + $e.InstallDir }
+            elseif ($EF.SvcExe -match '(?i)\\Users\\([^\\]+)\\AppData\\Local\\Programs\\') { $EF.Topology = 'desktop app (installed by user ' + $matches[1] + ')' }
+            else { $EF.Topology = 'other location: ' + $EF.SvcExe }
+        }
+        $EF.InstallExe = Join-Path $e.InstallDir 'WindowService.exe'
+        $e.Installed = $EF.HasSvc -or (Test-Path -LiteralPath $EF.InstallExe) -or ($EF.AppInstalls.Count -gt 0) -or (Test-Path -LiteralPath (Join-Path $e.DataDir 'HelperService.exe'))
+        $EF.Leftovers = @($e.InstallDir, $e.DataDir, $e.MonDir, ('HKLM:\' + $e.Hklm) | Where-Object { Test-Path -LiteralPath $_ })
+    }
+    if (-not $e.Installed) { continue }
+
+    Step ($e.Name + ': files (versions, hashes, signatures, DLL imports)') {
+        $dirs = @()
+        if ($EF.SvcExe) { $dirs += (Split-Path -Parent $EF.SvcExe) }
+        $dirs += $e.InstallDir, $e.DataDir
+        foreach ($ai in $EF.AppInstalls) { $dirs += (Join-Path (Split-Path -Parent $ai.Exe) 'resources\binaries') }
+        $dirs = @($dirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+        $EF.FileDirs = $dirs
+        $EF.Files = @()
         foreach ($d in $dirs) {
-            $wer = Get-ChildItem $d.FullName -Filter "*.wer" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $wer) { continue }
-            $r = Read-WerReport $wer.FullName
-            if ($r) {
-                $bn = $r.ByName
-                $werHits += [PSCustomObject]@{
-                    Mtime    = $wer.LastWriteTime
-                    App      = $bn["Application Name"]
-                    AppVer   = $bn["Application Version"]
-                    FaultMod = $bn["Fault Module Name"]
-                    FaultVer = $bn["Fault Module Version"]
-                    ExCode   = $bn["Exception Code"]
-                    ExOff    = $bn["Exception Offset"]
-                    Path     = $d.FullName
-                }
+            foreach ($f in @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '^\.(exe|dll)$' })) {
+                try { $EF.Files += Get-FileFacts $f.FullName } catch { Add-Gap ('file ' + $f.FullName + ': ' + $_.Exception.Message) }
             }
         }
-    }
-}
-
-if ($werHits.Count -eq 0) {
-    Check "WER reports for PiFocus binaries" "PASS" "none in ReportQueue/ReportArchive"
-} else {
-    $Findings.WerCrashCount = $werHits.Count
-    Check "WER crash reports found" "FAIL" ("{0} report(s) for PiFocus binaries - service has been dying at the CRT/loader level" -f $werHits.Count)
-
-    # Group by fault signature (same module+version+code+offset = same crash)
-    $groups = $werHits | Group-Object FaultMod,FaultVer,ExCode,ExOff | Sort-Object Count -Descending
-    Line ""
-    Line "  -- Top crash signatures (most-recent timestamp shown) --" "DarkGray"
-    foreach ($g in ($groups | Select-Object -First 5)) {
-        $first   = $g.Group[0]
-        $newest  = ($g.Group | Sort-Object Mtime -Descending)[0].Mtime
-        Line ("    [{0}x] App={1} v{2}  ->  Fault: {3} v{4}  (Code=0x{5}  Offset=0x{6})  newest={7}" -f $g.Count,$first.App,$first.AppVer,$first.FaultMod,$first.FaultVer,$first.ExCode,$first.ExOff,$newest) "Red"
-
-        # SMOKING-GUN detector: faulting module is the CRT and it's < 14.30 -> redist mismatch
-        if ($first.FaultMod -match "MSVCP140\.dll|VCRUNTIME140\.dll|VCRUNTIME140_1\.dll") {
-            $faultNum = 0
-            if ($first.FaultVer -match "^(\d+)\.(\d+)") { $faultNum = [int]$matches[1] * 100 + [int]$matches[2] }
-            if ($faultNum -gt 0 -and $faultNum -lt 1430) {
-                $Findings.WerCrtMismatch = $true
-                Line ("        ^^ SMOKING GUN: fault is INSIDE a CRT DLL older than 14.30 - VC++ runtime SKEW. The new build's bundled CRT trio fixes this; OR install the latest vc_redist.x64.exe.") "Red"
-            } elseif ($first.ExCode -eq "c0000005") {
-                Line ("        Note: ACCESS_VIOLATION inside a CRT DLL even at a modern version usually still means CRT version skew (mixed bundled vs system) - check that ALL THREE of msvcp140 / vcruntime140 / vcruntime140_1 come from the same toolset.") "Yellow"
-            }
-        } elseif ($first.FaultMod -match "sentry\.dll|crashpad") {
-            Line ("        Note: fault is inside sentry/crashpad - matches the init-crash-reporter phase issue.") "Yellow"
-        }
-    }
-}
-
-#============================================================================ 3
-Section "3. HELPER PROCESS (must run in the user's session, not 0)"
-$helpers = @(Get-Process -Name "HelperService" -ErrorAction SilentlyContinue)
-$Findings.HelperInUserSession = $false
-if ($helpers.Count -eq 0) {
-    Check "HelperService.exe running" "FAIL" "no HelperService process found"
-} else {
-    foreach ($h in $helpers) {
-        $inUser = ($null -ne $ConsoleSession -and $h.SessionId -eq $ConsoleSession)
-        if ($inUser) { $Findings.HelperInUserSession = $true }
-        $st = if ($h.SessionId -eq 0) { "WARN" } elseif ($inUser) { "PASS" } else { "WARN" }
-        Check ("HelperService PID {0}" -f $h.Id) $st ("session={0}{1}" -f $h.SessionId, $(if($h.SessionId -eq 0){" (SESSION 0 - cannot see the user's desktop)"}elseif($inUser){" (active user session)"}else{" (not the active session)"}))
-    }
-    if (-not $Findings.HelperInUserSession) { Check "Helper in active user session" "FAIL" "helper is not in the logged-in user's session -> no window/activity capture" }
-}
-
-#============================================================================ 4
-Section ("4. DEVICE TOKEN / AUTH  (HKCU\{0}\DeviceApiKey)" -f $HkcuHelper)
-$token = $null
-$tokenSrc = $null
-$tokenBinary = $false
-if ($ConsoleSid) {
-    try {
-        $p = Get-ItemProperty ("Registry::HKEY_USERS\{0}\{1}" -f $ConsoleSid, $HkcuHelper) -ErrorAction Stop
-        if ($p.DeviceApiKey) { $tokenBinary = ($p.DeviceApiKey -is [byte[]]); $token = [string]$p.DeviceApiKey; $tokenSrc = ("HKU\{0}\{1}" -f $ConsoleSid, $HkcuHelper) }
-    } catch {}
-}
-if (-not $token) {
-    try {
-        $p = Get-ItemProperty ("HKCU:\{0}" -f $HkcuHelper) -ErrorAction Stop
-        if ($p.DeviceApiKey) { $tokenBinary = ($p.DeviceApiKey -is [byte[]]); $token = [string]$p.DeviceApiKey; $tokenSrc = ("HKCU\{0}" -f $HkcuHelper) }
-    } catch {}
-}
-$Findings.TokenPresent = [bool]$token
-if ($token) {
-    if ($tokenBinary) {
-        # F-01: token stored as REG_BINARY (DPAPI-encrypted at rest). At rest it is an
-        # opaque blob (the decrypted value is apiKeyId.secret); a '.' check on the raw
-        # bytes is meaningless, so do NOT flag "malformed". See F-01 block for length.
-        Check "Device token present" "PASS" ("REG_BINARY / DPAPI-encrypted at rest (F-01)  [{0}]" -f $tokenSrc)
-    } else {
-        $looksJwt = $token.Contains(".")
-        Check "Device token present" "PASS" ("{0}  [{1}]" -f (Mask $token),$tokenSrc)
-        if (-not $looksJwt) { Check "Token format" "WARN" "plaintext (REG_SZ) with no '.' separator - may be malformed (expected apiKeyId.secret)" }
-    }
-} else {
-    Check "Device token present" "FAIL" "DeviceApiKey not set -> uploads will be unauthenticated. User likely has NOT logged into the PiFocus desktop app."
-}
-
-#============================================================================ 5
-Section "5. TRACKING / PAUSE STATE"
-$trackVal = $null
-try { $pf2 = Get-ItemProperty $HklmRoot -ErrorAction Stop; $trackVal = $pf2.TrackingEnabled } catch {}
-$Findings.Paused = $false
-if ($null -eq $trackVal) { Check "HKLM TrackingEnabled" "INFO" "not set (defaults to ENABLED)" }
-elseif ([int]$trackVal -eq 1) { Check "HKLM TrackingEnabled" "PASS" "1 = tracking ENABLED" }
-else { $Findings.Paused = $true; Check "HKLM TrackingEnabled" "FAIL" "0 = tracking PAUSED -> no data will be collected" }
-
-# best-effort: read the live pause event (signaled = paused)
-try {
-    if (-not ("PiFocusEvt" -as [type])) {
-        Add-Type -Namespace PiFocus -Name Evt -MemberDefinition @"
-[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError=true)]
-public static extern System.IntPtr OpenEvent(uint dwDesiredAccess, bool bInheritHandle, string lpName);
-[System.Runtime.InteropServices.DllImport("kernel32.dll")]
-public static extern uint WaitForSingleObject(System.IntPtr hHandle, uint dwMilliseconds);
-[System.Runtime.InteropServices.DllImport("kernel32.dll")]
-public static extern bool CloseHandle(System.IntPtr hObject);
-"@ -ErrorAction Stop
-    }
-    $h = [PiFocus.Evt]::OpenEvent(0x00100000, $false, $PauseEvent)  # SYNCHRONIZE
-    if ($h -ne [IntPtr]::Zero) {
-        $w = [PiFocus.Evt]::WaitForSingleObject($h, 0)   # 0 = signaled (paused), 258 = non-signaled (active)
-        [void][PiFocus.Evt]::CloseHandle($h)
-        if ($w -eq 0) { $Findings.Paused = $true; Check "Live pause event" "FAIL" "Global\PiFocusPauseEvent is SIGNALED = tracking PAUSED right now" }
-        else { Check "Live pause event" "PASS" "not signaled = tracking active" }
-    } else { Check "Live pause event" "INFO" "event not present (service may not be running)" }
-} catch { Check "Live pause event" "INFO" "could not query ($($_.Exception.Message))" }
-
-#============================================================================ 6
-Section "6. BACKEND CONNECTIVITY ($BackendHost)"
-$dnsOk=$false; $tcpOk=$false; $httpsOk=$false
-try { $ips = [System.Net.Dns]::GetHostAddresses($BackendHost); if ($ips) { $dnsOk=$true; Check "DNS resolve" "PASS" (($ips | ForEach-Object { $_.IPAddressToString }) -join ", ") } }
-catch { Check "DNS resolve" "FAIL" $_.Exception.Message }
-if ($dnsOk) {
-    $tcpOk = Test-Tcp $BackendHost 443
-    if ($tcpOk) { Check "TCP 443 reachable" "PASS" } else { Check "TCP 443 reachable" "FAIL" "blocked by firewall/network" }
-}
-if ($tcpOk) {
-    try {
-        $resp = Invoke-WebRequest -Uri ("https://{0}" -f $BackendHost) -Method Head -TimeoutSec 12 -UseBasicParsing -ErrorAction Stop
-        $httpsOk=$true; Check "HTTPS/TLS handshake" "PASS" ("HTTP {0}" -f [int]$resp.StatusCode)
-    } catch [System.Net.WebException] {
-        if ($_.Exception.Response) { $httpsOk=$true; Check "HTTPS/TLS handshake" "PASS" ("server responded HTTP {0} (reachable)" -f [int]$_.Exception.Response.StatusCode) }
-        else { Check "HTTPS/TLS handshake" "FAIL" $_.Exception.Message }
-    } catch { Check "HTTPS/TLS handshake" "WARN" $_.Exception.Message }
-}
-$Findings.BackendReachable = $httpsOk
-# Services use WinHTTP, whose proxy is SEPARATE from IE/WinINET
-try {
-    $p = (netsh winhttp show proxy) 2>$null
-    $pl = ($p | Where-Object { $_ -match "Proxy Server|Direct access|Proxy" } | Select-Object -First 3) -join " | "
-    if ($p -match "Direct access") { Check "WinHTTP proxy" "PASS" "Direct access (no proxy)" }
-    else { Check "WinHTTP proxy" "INFO" $pl }
-} catch {}
-
-#============================================================================ 7
-Section "7. RUNTIME LOGS  ($DebugLogDir)"
-$script:Notable = New-Object System.Collections.Generic.List[string]
-if (-not (Test-Path $DebugLogDir)) {
-    Check "debugLogs folder" "FAIL" "$DebugLogDir missing -> services have never run / wrong data path"
-} else {
-    foreach ($svcName in @("WindowService","HelperService")) {
-        $files = @(Get-ChildItem $DebugLogDir -Filter "*-$svcName.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
-        if ($files.Count -eq 0) { Check "$svcName log" "WARN" "no log files (service may have never started)"; continue }
-        $newest = $files[0]
-        $ageHrs = [math]::Round(((Get-Date) - $newest.LastWriteTime).TotalHours,1)
-        $fresh = if ($ageHrs -le 24) { "PASS" } else { "WARN" }
-        Check "$svcName log freshness" $fresh ("newest={0}  ({1}h ago)" -f $newest.Name,$ageHrs)
-
-        $events = New-Object System.Collections.Generic.List[object]
-        foreach ($f in @($files | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 5000)) { $events.Add($o) } }
-
-        $errs = @($events | Where-Object { $_.level -eq "ERROR" -or $_.level -eq "CRASH" })
-        Line ("    {0}: parsed {1} events, {2} ERROR/CRASH" -f $svcName,$events.Count,$errs.Count) "DarkGray"
-
-        # latest crash
-        $crash = $events | Where-Object { $_.category -eq "crash.fatal" } | Select-Object -Last 1
-        if ($crash) {
-            $Findings.CrashFatal = $true
-            $d = $crash.data
-            Line ("    CRASH.FATAL @ {0}: {1} in {2} (phase={3})" -f $crash.ts, $d.exceptionName, $d.faultModule, $d.phase) "Red"
-        }
-        # restart-loop / running lifecycle
-        $rl = $events | Where-Object { $_.category -eq "service.lifecycle" -and $_.message -match "restart loop|1053|WITHOUT a stop" } | Select-Object -Last 1
-        if ($rl) { Line ("    LIFECYCLE @ {0}: {1}" -f $rl.ts,$rl.message) "Yellow" }
-
-        # show last few ERROR/CRASH
-        foreach ($e in ($errs | Select-Object -Last 6)) {
-            Line ("    [{0}] {1} | {2} | {3}" -f $e.level,$e.ts,$e.category,$e.message) "DarkYellow"
-        }
-
-        # tally intermittent/historical signatures so they are visible even
-        # when the CURRENT snapshot is healthy
-        $cf = @($events | Where-Object { $_.category -eq "crash.fatal" })
-        if ($cf.Count -gt 0) { $script:Notable.Add(("{0}: {1} native crash(es); last @ {2} ({3})" -f $svcName,$cf.Count,$cf[-1].ts,$cf[-1].data.exceptionName)) }
-        $tw = @($events | Where-Object { ($_.category -eq "token.registry_write" -or $_.category -eq "token.write") -and ($_.level -eq "ERROR") })
-        if ($tw.Count -gt 0) { $script:Notable.Add(("{0}: {1} token-write failure(s); last @ {2} ('{3}')" -f $svcName,$tw.Count,$tw[-1].ts,$tw[-1].message)) }
-        $emptySid = @($events | Where-Object { $_.message -match "empty SID" -or $_.message -match "WTSQueryUserToken failed" })
-        if ($emptySid.Count -gt 0) { $script:Notable.Add(("{0}: {1} 'no active user session' event(s) (WTSQueryUserToken/empty SID) - token cannot be written while no one is logged on" -f $svcName,$emptySid.Count)) }
-        $ws = @($events | Where-Object { $_.category -match "^websocket" -and $_.level -ne "INFO" })
-        if ($ws.Count -gt 0) { $script:Notable.Add(("{0}: {1} websocket disconnect/fail event(s)" -f $svcName,$ws.Count)) }
-        $pf = @($events | Where-Object { $_.category -eq "pipe.fail" -or $_.category -eq "pipe.request_fail" -or $_.category -eq "pipe.data_fail" })
-        if ($pf.Count -gt 0) { $script:Notable.Add(("{0}: {1} named-pipe failure(s) (service<->helper IPC)" -f $svcName,$pf.Count)) }
-    }
-
-    # --- THE money question: was data actually uploaded? ---
-    Line ""
-    Line "  -- Activity upload status (api -> /agent/ingest/activities) --" "DarkGray"
-    $hsFiles = @(Get-ChildItem $DebugLogDir -Filter "*-HelperService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
-    $apiEvents = New-Object System.Collections.Generic.List[object]
-    foreach ($f in @($hsFiles | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { if ($o.category -eq "api" -or $o.category -eq "api.transport_fail") { $apiEvents.Add($o) } } }
-    $uploads = @($apiEvents | Where-Object { $_.endpoint -match $ActivitiesEP -or $_.message -match $ActivitiesEP })
-    $transportFails = @($apiEvents | Where-Object { $_.category -eq "api.transport_fail" })
-    if ($uploads.Count -gt 0) {
-        $last = $uploads | Select-Object -Last 1
-        $code = $last.statusCode
-        $st = if ($code -ge 200 -and $code -lt 300) { "PASS" } elseif ($code -eq 401 -or $code -eq 403) { "FAIL" } else { "WARN" }
-        $Findings.LastUploadCode = [int]$code
-        Check "Last activities upload" $st ("HTTP {0} @ {1}" -f $code,$last.ts)
-        if ($code -eq 401 -or $code -eq 403) { $Findings.AuthRejected = $true }
-        if ($code -ge 500) { $Findings.BackendError = $true }
-    } else {
-        Check "Last activities upload" "WARN" "no upload attempts found in recent helper logs"
-    }
-    if ($transportFails.Count -gt 0) {
-        $Findings.TransportFail = $true
-        $tf = $transportFails | Select-Object -Last 1
-        Check "Network transport failures" "FAIL" ("{0} fails; last @ {1} win32={2}" -f $transportFails.Count,$tf.ts,$tf.data.win32)
-    }
-
-    # --- Token provisioning (WindowService machine-key) -- WHY the token is missing ---
-    # On a company (Intune) device there is NO desktop-app login, so the device
-    # token arrives ONLY via WindowService: GET /user-devices/<id>/machine-key, then
-    # WindowService DPAPI-encrypts it into HKU\<active-user-SID>\Software\PiFocus\Helper.
-    # Three independent failure points, each surfaced from the WindowService log:
-    #   (1) identity resolved to MachineGuid/Unknown -- BIOS + EntDMID both failed  [serial.result]
-    #   (2) the machine-key GET itself failed                                       [token.fetch ERROR]
-    #   (3) the GET succeeded but the token could NOT be persisted (no active user  [token.registry_write / token.sid]
-    #       session / DPAPI) -- "fetched but not written".
-    Line ""
-    Line "  -- Token provisioning (WindowService machine-key) --" "DarkGray"
-    # These are read from the WindowService LOG (a rolling history), so any error here may
-    # be OLD. Section 4 already read the LIVE registry into $Findings.TokenPresent. If a
-    # token IS present now, historical fetch/write/check errors are reframed as HISTORICAL
-    # (INFO) instead of FAIL, so the report never contradicts itself (token present in
-    # section 4 but "NOT present" here). If NO token is present, they stay as the FAIL.
-    $tokLiveOk = [bool]$Findings.TokenPresent
-    $wfTok = @(Get-ChildItem $DebugLogDir -Filter "*-WindowService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
-    $wvTok = New-Object System.Collections.Generic.List[object]
-    foreach ($f in @($wfTok | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wvTok.Add($o) } }
-
-    # (1) identity the agent ACTUALLY resolved at runtime (serial.result: BIOS/EntDMID/MachineGuid/Unknown)
-    $serRes = $wvTok | Where-Object { $_.category -eq 'serial.result' } | Select-Object -Last 1
-    if ($serRes) {
-        $src = "$($serRes.data.source)"
-        $Findings.AgentIdSource = $src
-        $Findings.IdentityIsMachineGuid = ($src -eq 'MachineGuid')
-        $sSt = if ($src -eq 'MachineGuid' -or [string]::IsNullOrWhiteSpace($src)) { 'WARN' } else { 'INFO' }
-        Check "Agent resolved identity (runtime)" $sSt ("source={0}  value={1}{2}" -f $src,$serRes.data.value,$(if ($src -eq 'MachineGuid') { "  <-- BIOS + EntDMID both failed; backend maps by EntDMID so MachineGuid will NOT match" } else { "" }))
-    }
-
-    # (2) machine-key GET outcome (token.fetch ERROR)
-    $tokFetchErr = @($wvTok | Where-Object { $_.category -eq 'token.fetch' -and $_.level -eq 'ERROR' })
-    if ($tokFetchErr.Count -gt 0) {
-        $Findings.MachineKeyFailed = $true
-        $ltf = $tokFetchErr | Select-Object -Last 1
-        $mkKind =
-            if     ($ltf.message -match 'JSON parse')                   { $Findings.MkJsonFail = $true;  'backend returned NON-JSON (device not found / not mapped, or server error)' }
-            elseif ($ltf.message -match 'HTTP send|send/receive')       { $Findings.MkHttpFail = $true;  'HTTP send/receive failed (network / proxy / TLS on this device)' }
-            elseif ($ltf.message -match 'Empty response')               { $Findings.MkEmpty = $true;     'empty response body from machine-key' }
-            elseif ($ltf.message -match 'placeholder|bad.?serial|Refus') { $Findings.MkBadSerial = $true; 'refused: placeholder serial AND EntDMID fallback failed' }
-            else                                                         { "$($ltf.message)" }
-        if ($tokLiveOk) {
-            Check "machine-key GET (token.fetch)" "INFO" ("{0} earlier failure(s); last @ {1} -> {2}  (HISTORICAL - a token IS present now, see section 4)" -f $tokFetchErr.Count,$ltf.ts,$mkKind)
-        } else {
-            Check "machine-key GET (token.fetch)" "FAIL" ("{0} failure(s); last @ {1} -> {2}" -f $tokFetchErr.Count,$ltf.ts,$mkKind)
-        }
-    } else {
-        Check "machine-key GET (token.fetch)" "INFO" "no token.fetch errors in recent WindowService log"
-    }
-
-    # (3) token WRITE outcome -- GET may have succeeded but persist failed (no active session / DPAPI)
-    $tokWriteErr = @($wvTok | Where-Object { ($_.category -eq 'token.registry_write' -or $_.category -eq 'token.sid') -and $_.level -eq 'ERROR' })
-    if ($tokWriteErr.Count -gt 0) {
-        $lw = $tokWriteErr | Select-Object -Last 1
-        if ($lw.message -match 'empty SID|no active console|CryptProtectData|impersonat') { $Findings.TokenWriteNoSession = $true }
-        if ($tokLiveOk) {
-            Check "machine-key token WRITE" "INFO" ("{0} earlier write issue(s); last: {1}  (HISTORICAL - token IS persisted now, see section 4)" -f $tokWriteErr.Count,$lw.message)
-        } else {
-            Check "machine-key token WRITE" "WARN" ("{0} write issue(s); last: {1} -> token NOT persisted (WindowService needs an active console user session to DPAPI-seal it)" -f $tokWriteErr.Count,$lw.message)
-        }
-    }
-
-    # WindowService's own present/absent verdict (token.check). This comes from the LOG, so
-    # it can be stale. Reconcile against the LIVE registry read in section 4: if the token
-    # is present now but an older log line said "NOT present", surface it as HISTORICAL,
-    # never as a FAIL that contradicts section 4.
-    $tokChk = $wvTok | Where-Object { $_.category -eq 'token.check' } | Select-Object -Last 1
-    if ($tokChk) {
-        $logSaysAbsent = ($tokChk.message -match 'NOT present')
-        if ($tokLiveOk -and $logSaysAbsent) {
-            Check "WindowService token-registry check" "INFO" ("last LOG verdict (@{0}): '{1}' - HISTORICAL; the token IS present in the live registry now (see section 4)" -f $tokChk.ts,$tokChk.message)
-        } else {
-            Check "WindowService token-registry check" $(if ($logSaysAbsent) { 'FAIL' } else { 'PASS' }) ("{0}" -f $tokChk.message)
-        }
-    }
-}
-
-# daily_reports = locally produced data
-Section "7b. LOCAL DATA (daily_reports)"
-if (-not (Test-Path $ReportsDir)) { Check "daily_reports folder" "WARN" "$ReportsDir missing - no local data produced yet" }
-else {
-    $allRep = @(Get-ChildItem $ReportsDir -Filter "*.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
-    if ($allRep.Count -eq 0) { Check "daily_reports content" "WARN" "no report files - tracking likely not running" }
-    else {
-        $r = $allRep[0]
-        $Findings.LocalDataExists = ($r.Length -gt 50)
-        $st = if ($r.Length -gt 50) { "PASS" } else { "WARN" }
-        Check "Latest daily report" $st ("{0}  size={1}B  modified={2}" -f $r.Name,$r.Length,$r.LastWriteTime)
-
-        # Gap detection: which of the last 14 calendar days have NO report file?
-        # Reports are named "YYYY-MM-DD.json". Weekends/leave are fine, but a
-        # missing weekday between two present days = service crashed that day.
-        $havingSet = @{}
-        foreach ($f in $allRep) { $havingSet[$f.Name] = $true }
-        $today = Get-Date
-        $missing = @()
-        for ($i = 0; $i -lt 14; $i++) {
-            $d = $today.AddDays(-$i).ToString("yyyy-MM-dd")
-            if (-not $havingSet.ContainsKey("$d.json")) { $missing += $d }
-        }
-        if ($missing.Count -eq 0) {
-            Check "Report continuity (last 14 days)" "PASS" "no gaps"
-        } else {
-            # weekends are expected; call out only if a gap looks like a weekday
-            $weekdayGaps = @($missing | Where-Object {
-                $dow = [DateTime]::Parse($_).DayOfWeek
-                $dow -ne 'Saturday' -and $dow -ne 'Sunday'
-            })
-            $st = if ($weekdayGaps.Count -gt 0) { "WARN" } else { "INFO" }
-            $note = if ($weekdayGaps.Count -gt 0) { "  (weekday gaps in bold: " + ($weekdayGaps -join ", ") + ")" } else { "  (weekend/holiday only)" }
-            Check "Report continuity (last 14 days)" $st ("missing: {0}{1}" -f ($missing -join ", "),$note)
-        }
-    }
-}
-
-# install log tail
-if (Test-Path $InstallLog) {
-    Section "7c. INSTALL LOG (tail)"
-    # Tail 80 (up from 25) because the 1.0.5+ install.ps1 writes a much
-    # longer per-install block: PACKAGE INVENTORY (~10 lines) + freshness
-    # checks + Copy-ItemVerified per-file rows + POST-INSTALL VERIFICATION
-    # + VERDICT banner. Tail 25 would truncate everything before the final
-    # verdict and we'd lose the copy evidence.
-    foreach ($ln in (Get-Content $InstallLog -Tail 80 -ErrorAction SilentlyContinue)) {
-        $c = if ($ln -match "\[ERROR\]") { "Red" } else { "DarkGray" }
-        Line ("    $ln") $c
-    }
-
-    # Install-script generation check: 1.0.5+ install.ps1 always writes a
-    # "VERDICT env=... version=... Helper_fresh=... Window_fresh=..." line
-    # as its final action. If that line is ABSENT from the entire log, IT
-    # is still deploying the pre-1.0.5 .intunewin and the new safeguards
-    # (source marker preflight, Copy-ItemVerified, post-install marker
-    # check, verdict banner) never ran on this device. This is the exact
-    # failure mode that left Drashti / Jahanvi with a stale June-3 Helper.
-    $verdictLines = @(Get-Content $InstallLog -ErrorAction SilentlyContinue | Where-Object { $_ -match 'VERDICT env=' })
-    if ($verdictLines.Count -gt 0) {
-        $Findings.NewInstallScriptRan = $true
-        $latest = $verdictLines[-1]
-        Check "New install script generation (1.0.5+)" "PASS" ("saw: " + $latest.Trim())
-        # If any verdict shows Helper_fresh=False, that means the marker
-        # check tripped -- stale binary somehow reached the device.
-        if ($latest -match 'Helper_fresh=False|Window_fresh=False') {
-            $Findings.StaleBinaryOnDevice = $true
-            Check "Post-install marker verification" "FAIL" "install.ps1 detected a STALE binary on disk. See PACKAGE INVENTORY lines above."
-        }
-    } else {
-        $Findings.OldInstallScriptStillDeployed = $true
-        Check "New install script generation (1.0.5+)" "FAIL" "no 'VERDICT env=' line anywhere in Install.log -- IT is still deploying the pre-1.0.5 .intunewin. New marker-safeguards never ran on this device. FIX: IT must upload the new install.intunewin (version 1.0.5) to Intune, replacing the currently-deployed package."
-    }
-}
-
-# Intune Management Extension log - the gold standard for "did Intune try to
-# push PiFocus to this device, and if so what happened?" Only relevant on
-# MDM-enrolled devices; ignored on personal ones.
-if ($Findings.IntuneEnrolled) {
-    $imeLogDir = "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs"
-    if (Test-Path $imeLogDir) {
-        $imeLogs = @(Get-ChildItem $imeLogDir -Filter "IntuneManagementExtension*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 3)
-        if ($imeLogs.Count -gt 0) {
-            Section "7c2. INTUNE MANAGEMENT EXTENSION LOG (PiFocus mentions)"
-            $piLines = @()
-            foreach ($log in $imeLogs) {
-                try {
-                    $lines = Get-Content $log.FullName -Tail 5000 -ErrorAction SilentlyContinue
-                    $piLines += ($lines | Where-Object { $_ -match "PiFocus|piFocus|pi-focus" })
-                } catch {}
-            }
-            if ($piLines.Count -gt 0) {
-                Line ("    {0} PiFocus-mentioning lines across the last {1} IME log file(s)" -f $piLines.Count,$imeLogs.Count) "DarkGray"
-                # Show the last 20 lines - if the install failed, the error is here
-                foreach ($ln in ($piLines | Select-Object -Last 20)) {
-                    $short = if ($ln.Length -gt 280) { $ln.Substring(0,280) + "..." } else { $ln }
-                    $c = if ($ln -match "\bError\b|Failed|Failure|0x[0-9a-fA-F]{8}") { "Red" }
-                         elseif ($ln -match "\bSuccess\b|Installed successfully|Detection succeeded") { "Green" }
-                         else { "DarkGray" }
-                    Line ("    $short") $c
-                }
-                # count outcomes
-                $errCount  = @($piLines | Where-Object { $_ -match "\bError\b|Failed|Failure" }).Count
-                $succCount = @($piLines | Where-Object { $_ -match "Installed successfully|Detection succeeded|installation successful" }).Count
-                if ($errCount -gt 0)  { $Findings.IntuneInstallFailed = $true; Check "Intune IME: PiFocus install errors" "FAIL" ("$errCount error-line(s) in IME log - Intune tried to install PiFocus and it failed. See lines above.") }
-                if ($succCount -gt 0) { Check "Intune IME: PiFocus install successes" "PASS" ("$succCount success-line(s) - Intune has installed PiFocus at some point on this device") }
-            } else {
-                Check "Intune IME: PiFocus mentions" "WARN" "no PiFocus mentions in the last 3 IME log files. Either this device is not in the PiFocus assignment group, OR the assignment reached it before these log files were rotated in. Check MEM console for this device's app assignment status."
+        $EF.WsFile = @($EF.Files | Where-Object { $EF.SvcExe -and $_.Path -eq $EF.SvcExe }) | Select-Object -First 1
+        $EF.HelperPath = Join-Path $e.DataDir 'HelperService.exe'
+        $EF.HsFile = @($EF.Files | Where-Object { $_.Path -eq $EF.HelperPath }) | Select-Object -First 1
+        # Version records the installers write.
+        $EF.VersionFiles = @()
+        foreach ($vf in @((Join-Path $e.InstallDir 'version.txt'), (Join-Path $e.DataDir 'service-installed-version.txt'), (Join-Path $e.DataDir 'helper-installed-version.txt')) + @($dirs | ForEach-Object { Join-Path $_ 'version.txt' })) {
+            if ((Test-Path -LiteralPath $vf) -and -not ($EF.VersionFiles | Where-Object { $_.Path -eq $vf })) {
+                $EF.VersionFiles += @{ Path = $vf; Value = ((Get-Content -LiteralPath $vf -Raw -ErrorAction SilentlyContinue) -replace '\s+', ' ').Trim(); Written = (Get-Item -LiteralPath $vf).LastWriteTime }
             }
         }
-    }
-}
-
-# Electron app log - catches the OTHER install path:
-# user cancelled UAC, wmic missing, service install failure, multi-instance loop.
-if ($ElectronAppLog -and (Test-Path $ElectronAppLog)) {
-    Section "7d. ELECTRON APP LOG  ($ElectronAppLog)"
-    $tail = Get-Content $ElectronAppLog -Tail 400 -ErrorAction SilentlyContinue
-
-    # signature counts
-    $sigUac      = @($tail | Where-Object { $_ -match "User did not grant permission" })
-    $sigInstFail = @($tail | Where-Object { $_ -match "installService failed|Service installation failed|failed to initialize background services" })
-    $sigWmic     = @($tail | Where-Object { $_ -match "'wmic' is not recognized" })
-    $sigNoSerial = @($tail | Where-Object { $_ -match "Failed to get serial number|No serial number found" })
-    $sigMulti    = @($tail | Where-Object { $_ -match "Got single instance lock: false|Another instance is running" })
-    $sigNoSvc    = @($tail | Where-Object { $_ -match "service state.*exists: false" })
-    $sigDailyMiss= @($tail | Where-Object { $_ -match "\[dailyReport\] File does not exist" })
-    $sigAsarFail = @($tail | Where-Object { $_ -match "ERR_FAILED.*app\.asar|Failed to load URL.*app\.asar" })
-    $sigOauth    = @($tail | Where-Object { $_ -match "accounts\.google\.com|Google OAuth|OAuth flow|webContents" })
-    $sigNoRefresh= @($tail | Where-Object { $_ -match "No refresh token available" })
-    $sigEperm    = @($tail | Where-Object { $_ -match "operation not permitted, copyfile|EPERM.*copyfile|helper install failed" })
-    $sigVersion  = $tail | Where-Object { $_ -match "\[App\] Electron version|pi-focus-business-app/" } | Select-Object -First 1
-    $sigVersion  = [string]$sigVersion
-
-    if ($sigVersion)              {                                          Check "Electron: app version line" "INFO" ($sigVersion.Substring(0,[Math]::Min(160,$sigVersion.Length))) }
-    if ($sigUac.Count -gt 0)      { $Findings.UacCancelled = $true;          Check "Electron: UAC elevation cancelled by user" "FAIL" ("seen {0}x in tail - service was never installed" -f $sigUac.Count) }
-    if ($sigInstFail.Count -gt 0) { $Findings.ElectronInstallFailed = $true; Check "Electron: service install failed" "FAIL" ("seen {0}x" -f $sigInstFail.Count) }
-    if ($sigWmic.Count -gt 0)     { $Findings.WmicMissing = $true;           Check "Electron: 'wmic' not recognized" "WARN" "Win11 24H2+ removes wmic - device serial number cannot be read, backend cannot identify this device" }
-    if ($sigNoSerial.Count -gt 0) {                                          Check "Electron: serial number not obtained" "WARN" ("seen {0}x" -f $sigNoSerial.Count) }
-    if ($sigAsarFail.Count -gt 0) { $Findings.AsarLoadFail = $true;          Check "Electron: asar load failed (ERR_FAILED)" "FAIL" ("seen {0}x - app.asar could not be loaded by the renderer. Most likely Defender/AV quarantined it, or the install is corrupted." -f $sigAsarFail.Count) }
-    if ($sigOauth.Count -gt 0)    {                                          Check "Electron: OAuth/login activity present" "INFO" ("seen {0}x in app.log" -f $sigOauth.Count) }
-    if ($sigMulti.Count -gt 0)    {                                          Check "Electron: multi-instance restart loop" "WARN" ("seen {0}x - app keeps relaunching and re-prompting UAC" -f $sigMulti.Count) }
-    if ($sigNoSvc.Count -gt 0)    {                                          Check "Electron: service state = not installed" "INFO" ("seen {0}x" -f $sigNoSvc.Count) }
-    if ($sigDailyMiss.Count -gt 0){                                          Check "Electron: daily_reports missing (UI side)" "INFO" ("seen {0}x - app cannot find local data" -f $sigDailyMiss.Count) }
-    if ($sigNoRefresh.Count -gt 0){                                          Check "Electron: no refresh token" "WARN" ("seen {0}x - user never completed sign-in (or tokens cleared) -> app cannot mint the device key" -f $sigNoRefresh.Count) }
-    if ($sigEperm.Count -gt 0)    {                                          Check "Electron: helper copy EPERM (hardened dir)" "INFO" ("seen {0}x - C:\ProgramData\PiFocus files are SYSTEM-owned (Intune-hardened); Electron defers to an elevated copy. Harmless unless elevation was declined. On a company device the Electron app should be removed (Remove-PiFocusElectronApp.ps1)." -f $sigEperm.Count) }
-
-    # last 15 error/warning lines from the app
-    Line ""
-    Line "  -- last error/warn lines from Electron app.log --" "DarkGray"
-    $errLines = @($tail | Where-Object { $_ -match "\[error\]|\[warn\]" } | Select-Object -Last 12)
-    foreach ($ln in $errLines) {
-        $c = if ($ln -match "\[error\]") { "Red" } else { "Yellow" }
-        Line ("    " + $ln.Substring(0,[Math]::Min($ln.Length,260))) $c
-    }
-} elseif ($ElectronAppLog) {
-    Section "7d. ELECTRON APP LOG"
-    Check "Electron app.log" "INFO" "$ElectronAppLog not found - app may not have been launched on this profile"
-}
-
-# Per-install batch logs the Electron app writes to %TEMP%
-if ($ElectronUserTemp -and (Test-Path $ElectronUserTemp)) {
-    $batchLogs = @(Get-ChildItem $ElectronUserTemp -Filter "pifocus_service_*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 3)
-    if ($batchLogs.Count -gt 0) {
-        Section ("7e. SERVICE-INSTALL BATCH LOGS  (most recent {0})" -f $batchLogs.Count)
-        foreach ($b in $batchLogs) {
-            Line ("  --- {0}  ({1}) ---" -f $b.Name,$b.LastWriteTime) "DarkGray"
-            $bt = Get-Content $b.FullName -Tail 20 -ErrorAction SilentlyContinue
-            foreach ($ln in $bt) {
-                $c = if ($ln -match "FAIL|error|Error code") { "Red" } elseif ($ln -match "SUCCESS|Complete") { "Green" } else { "DarkGray" }
-                Line ("    " + $ln) $c
-            }
-        }
-    }
-}
-
-#============================================================================ 7f
-Section "1.0.8 / 1.1.0 RELEASE VERIFICATION -- LOCK FIX + FUS + DYNAMIC IDLE + VERSION-REPORT + SECURITY (F-01)"
-# Self-contained verifier for the 1.0.8 service / 1.1.8 electron release:
-#   (a) the stuck-Inactive LOCK-STATE fix, and
-#   (b) security remediations F-01/F-02/F-03/F-09 (F-01 = device-token
-#       encryption-at-rest is the one directly observable on a device).
-# Everything here is READ-ONLY and degrades to INFO when a path/pipe/registry
-# value is absent. Reuses the topology already resolved above ($AgentExe /
-# $HelperExe for Intune, $ElectronBinDir for Electron). NEVER prints the token.
-$ExpectedSvcVer = [version]"1.0.8"
-$ExpectedAppVer = [version]"1.1.8"
-# 1.1.0 = the build that adds: the fast-user-switch stuck-lock fix (served-session
-# UNLOCK always clears), the dynamic idle threshold (idleThresholdSeconds from the
-# backend), and agent-version reporting (PATCH /agent/device-version). Service >= 1.1.0
-# is the proxy for "has the FUS stuck-Inactive fix".
-$ExpectedSvcVer110 = [version]"1.1.0"
-
-# -- helpers (local to this section) ---------------------------------------
-function Convert-ToVersionOrNull { param($s)
-    if ([string]::IsNullOrWhiteSpace([string]$s)) { return $null }
-    $m = [regex]::Match(([string]$s).Trim(), '\d+(\.\d+){1,3}')
-    if (-not $m.Success) { return $null }
-    try { return [version]$m.Value } catch { return $null }
-}
-# Fast ASCII-substring scan of a binary. Latin1 (cp28591) maps byte==codepoint,
-# so an ASCII needle matches via .NET String.IndexOf without a slow per-byte
-# PowerShell loop. Returns $true/$false, or $null if the file can't be read.
-function Test-BinaryHasString { param([string]$Path,[string]$Needle)
-    try {
-        if ([string]::IsNullOrEmpty($Path) -or -not (Test-Path -LiteralPath $Path)) { return $null }
-        $bytes = [System.IO.File]::ReadAllBytes($Path)
-        $hay = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
-        return ($hay.IndexOf($Needle, [System.StringComparison]::Ordinal) -ge 0)
-    } catch { return $null }
-}
-# Live lock-state query over the PROD named pipe (length-prefixed UTF-8 JSON).
-# Write: 4-byte LE uint32 length + {"type":"GET_LOCK_STATE"}.
-# Read : 4-byte LE uint32 length + that many bytes of {"locked":<bool>,"ok":true}.
-function Get-PiFocusLockState { param([int]$TimeoutMs = 3000)
-    $pipe = $null
-    try {
-        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.','PiFocusIPC',[System.IO.Pipes.PipeDirection]::InOut)
-        $pipe.Connect($TimeoutMs)
-        $req = [System.Text.Encoding]::UTF8.GetBytes('{"type":"GET_LOCK_STATE"}')
-        $lp  = [System.BitConverter]::GetBytes([uint32]$req.Length)
-        if (-not [System.BitConverter]::IsLittleEndian) { [Array]::Reverse($lp) }
-        $pipe.Write($lp,0,4); $pipe.Write($req,0,$req.Length); $pipe.Flush()
-        $hdr = New-Object byte[] 4; $got = 0
-        while ($got -lt 4) { $n = $pipe.Read($hdr,$got,4-$got); if ($n -le 0) { break }; $got += $n }
-        if ($got -lt 4) { return @{ ok=$false; error="no/short length header" } }
-        if (-not [System.BitConverter]::IsLittleEndian) { [Array]::Reverse($hdr) }
-        $len = [int][System.BitConverter]::ToUInt32($hdr,0)
-        if ($len -le 0 -or $len -gt 65536) { return @{ ok=$false; error="implausible length $len" } }
-        $buf = New-Object byte[] $len; $got = 0
-        while ($got -lt $len) { $n = $pipe.Read($buf,$got,$len-$got); if ($n -le 0) { break }; $got += $n }
-        $json = [System.Text.Encoding]::UTF8.GetString($buf,0,$got)
-        $obj = $null; try { $obj = $json | ConvertFrom-Json } catch {}
-        return @{ ok=$true; json=$json; obj=$obj }
-    } catch {
-        return @{ ok=$false; error=$_.Exception.Message }
-    } finally {
-        if ($pipe) { try { $pipe.Dispose() } catch {} }
-    }
-}
-
-# -- resolve the service binary THIS device actually runs (both topologies) --
-$RelSvcExe = $null
-if ($svc -and $svc.PathName) {
-    if ($svc.PathName -match '^\s*"([^"]+\.exe)"' -or $svc.PathName -match '^\s*(\S+\.exe)') { $RelSvcExe = $matches[1] }
-}
-if (-not $RelSvcExe -or -not (Test-Path -LiteralPath $RelSvcExe)) {
-    if ($Findings.AgentExe) { $RelSvcExe = $AgentExe }
-    elseif ($ElectronBinDir) { $ec = Join-Path $ElectronBinDir 'WindowService.exe'; if (Test-Path -LiteralPath $ec) { $RelSvcExe = $ec } }
-}
-if ($RelSvcExe) { Check "Resolved service binary" "INFO" $RelSvcExe }
-else { Check "Resolved service binary" "INFO" "no WindowService.exe located in either topology - dependent checks show INFO" }
-
-# -- (1) version gate: service >= 1.0.8 -------------------------------------
-$svcVer = $null
-if ($RelSvcExe -and (Test-Path -LiteralPath $RelSvcExe)) {
-    try { $svcVer = Convert-ToVersionOrNull ((Get-Item -LiteralPath $RelSvcExe).VersionInfo.FileVersion) } catch {}
-}
-if ($svcVer) {
-    if ($svcVer -ge $ExpectedSvcVer) { Check "Service version >= 1.0.8" "PASS" ("FileVersion={0} (>= {1})" -f $svcVer,$ExpectedSvcVer) }
-    else { $Findings.SvcVersionOld = $true; Check "Service version >= 1.0.8" "WARN" ("FileVersion={0} < {1} -- MISSING the stuck-Inactive lock fix AND security F-01/F-02/F-03/F-09. Redeploy 1.0.8." -f $svcVer,$ExpectedSvcVer) }
-} else { Check "Service version >= 1.0.8" "INFO" "could not read WindowService.exe FileVersion" }
-# version.txt (Intune topology writes it next to the exe)
-$vtxtVer = $null
-if (Test-Path -LiteralPath $VersionFile) { try { $vtxtVer = Convert-ToVersionOrNull ((Get-Content -LiteralPath $VersionFile -Raw)) } catch {} }
-if ($vtxtVer) {
-    if ($vtxtVer -ge $ExpectedSvcVer) { Check "version.txt >= 1.0.8" "PASS" ("{0}" -f $vtxtVer) }
-    else { $Findings.SvcVersionOld = $true; Check "version.txt >= 1.0.8" "WARN" ("{0} < {1}" -f $vtxtVer,$ExpectedSvcVer) }
-}
-
-# -- (2) lock-fix compile markers in WindowService.exe ----------------------
-if ($RelSvcExe -and (Test-Path -LiteralPath $RelSvcExe)) {
-    $hasLock = Test-BinaryHasString $RelSvcExe 'lock.reconcile'
-    $hasFus  = Test-BinaryHasString $RelSvcExe 'helper.stale_killed'
-    if     ($hasLock -eq $true)  { Check "Marker 'lock.reconcile' in binary" "PASS" "lock-state fix compiled in" }
-    elseif ($hasLock -eq $false) { $Findings.LockFixMissing = $true; Check "Marker 'lock.reconcile' in binary" "WARN" "ABSENT -- this WindowService.exe predates the lock-state fix (pre-1.0.8)" }
-    else   { Check "Marker 'lock.reconcile' in binary" "INFO" "could not scan binary" }
-    if     ($hasFus -eq $true)  { Check "Marker 'helper.stale_killed' in binary" "PASS" "fast-user-switch handling compiled in" }
-    elseif ($hasFus -eq $false) { Check "Marker 'helper.stale_killed' in binary" "WARN" "ABSENT -- fast-user-switch stale-helper handling not present (old build)" }
-    else   { Check "Marker 'helper.stale_killed' in binary" "INFO" "could not scan binary" }
-} else { Check "Lock-fix compile markers" "INFO" "WindowService.exe not located - skipping marker scan" }
-
-# -- (2b) 1.1.0 feature presence -------------------------------------------
-# Service >= 1.1.0 carries the fast-user-switch stuck-lock fix (the served
-# session's own UNLOCK always clears, even with a stale foreign lock latch).
-# The dynamic-idle + version-report strings live in HelperService.exe.
-if ($svcVer) {
-    if ($svcVer -ge $ExpectedSvcVer110) { Check "1.1.0 fast-user-switch lock fix" "PASS" ("service {0} >= 1.1.0 -- FUS served-session UNLOCK fix present" -f $svcVer) }
-    else { Check "1.1.0 fast-user-switch lock fix" "INFO" ("service {0} < 1.1.0 -- FUS stuck-lock relies ONLY on the ~3-cycle reconcile (can stick under FUS churn). Redeploy 1.1.0 for the instant-clear fix." -f $svcVer) }
-}
-$HelperScan = $null
-if ($Findings.AgentExe -and $HelperExe -and (Test-Path -LiteralPath $HelperExe)) { $HelperScan = $HelperExe }
-elseif ($ElectronBinDir) { $eh = Join-Path $ElectronBinDir 'HelperService.exe'; if (Test-Path -LiteralPath $eh) { $HelperScan = $eh } }
-if ($HelperScan) {
-    $hasIdle = Test-BinaryHasString $HelperScan 'idleThresholdSeconds'
-    $hasDevVer = Test-BinaryHasString $HelperScan '/agent/device-version'
-    if     ($hasIdle -eq $true)  { Check "1.1.0 dynamic idle threshold" "PASS" "helper reads backend idleThresholdSeconds (dynamic AFK)" }
-    elseif ($hasIdle -eq $false) { Check "1.1.0 dynamic idle threshold" "INFO" "ABSENT -- helper predates dynamic idle (hardcoded gate)" }
-    if     ($hasDevVer -eq $true)  { Check "1.1.0 agent-version report" "PASS" "helper PATCHes /agent/device-version (version reaches backend device record)" }
-    elseif ($hasDevVer -eq $false) { Check "1.1.0 agent-version report" "INFO" "ABSENT -- helper predates device-version reporting" }
-} else { Check "1.1.0 helper feature markers" "INFO" "HelperService.exe not located - skipping idle/device-version scan" }
-
-# -- (3) LIVE lock state over the named pipe (GET_LOCK_STATE) ----------------
-$lock = Get-PiFocusLockState 3000
-if ($lock.ok -and $null -ne $lock.obj) {
-    if ([bool]$lock.obj.locked) {
-        $Findings.LockReportedLocked = $true
-        Check "Live lock state (pipe GET_LOCK_STATE)" "WARN" ("service reports locked=TRUE. If the user is actively working, this is the stuck-Inactive bug (1.0.8 self-heals via lock.reconcile - see log scan below). raw={0}" -f $lock.json)
-    } else { Check "Live lock state (pipe GET_LOCK_STATE)" "PASS" ("locked=false (active). raw={0}" -f $lock.json) }
-} else {
-    Check "Live lock state (pipe GET_LOCK_STATE)" "INFO" ("pipe query unavailable ({0}). Service may be stopped, or a build that predates GET_LOCK_STATE." -f $lock.error)
-}
-
-# -- (4) lock.reconcile / self-heal evidence in the WindowService log --------
-if (Test-Path -LiteralPath $DebugLogDir) {
-    $wf = @(Get-ChildItem $DebugLogDir -Filter "*-WindowService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
-    if ($wf.Count -gt 0) {
-        $wev = New-Object System.Collections.Generic.List[object]
-        foreach ($f in @($wf | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wev.Add($o) } }
-        $rec  = @($wev | Where-Object { $_.category -eq 'lock.reconcile' })
-        $seed = @($rec | Where-Object { $_.message -match 'startup seed' })
-        $heal = @($rec | Where-Object { $_.message -match 'healing to (unlocked|locked)|self-heal' })
-        if ($rec.Count -gt 0) {
-            Check "lock.reconcile log entries" "INFO" ("{0} entr(y/ies): {1} startup-seed, {2} self-heal" -f $rec.Count,$seed.Count,$heal.Count)
-            $lastHeal = $heal | Select-Object -Last 1
-            if ($lastHeal) { Line ("    last self-heal @ {0}: {1}" -f $lastHeal.ts,$lastHeal.message) "DarkGray" }
-        } else { Check "lock.reconcile log entries" "INFO" "none in recent WindowService log (fix may not have needed to act, or build predates it)" }
-    } else { Check "lock.reconcile log entries" "INFO" "no WindowService.json logs present" }
-} else { Check "lock.reconcile log entries" "INFO" "$DebugLogDir missing" }
-
-# -- (4b) Fast-user-switch stuck-lock fingerprints (the fleet "inactive" cause) --
-# On a shared PC, a fast-user-switch latches the OUTGOING user's LOCK and then
-# FILTERS the INCOMING served user's UNLOCK -> the active user stays "locked" ->
-# 0% active -> Inactive. Two log fingerprints: FUS churn + the explicit
-# "dropped/filtered UNLOCK" reconcile incident.
-if (Test-Path -LiteralPath $DebugLogDir) {
-    $wf2 = @(Get-ChildItem $DebugLogDir -Filter "*-WindowService.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2)
-    if ($wf2.Count -gt 0) {
-        $wev2 = New-Object System.Collections.Generic.List[object]
-        foreach ($f in @($wf2 | Sort-Object LastWriteTime)) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $wev2.Add($o) } }
-        $fus = @($wev2 | Where-Object { "$($_.message)" -match 'Fast User Switch|fast-user-switch' })
-        $dropUnlock = @($wev2 | Where-Object { "$($_.message)" -match 'dropped/filtered UNLOCK|stuck-Inactive incident' })
-        if ($fus.Count -gt 0) { $Findings.IsSharedPC = $true; Check "Fast-user-switch activity" "WARN" ("{0} FUS event(s) -- SHARED PC; FUS is the stuck-lock trigger" -f $fus.Count) }
-        else { Check "Fast-user-switch activity" "INFO" "no FUS events recently (single-user, or none in window)" }
-        if ($dropUnlock.Count -gt 0) {
-            $Findings.FusDroppedUnlock = $true
-            $ld = $dropUnlock | Select-Object -Last 1
-            Check "FUS dropped/filtered UNLOCK" "WARN" ("{0} incident(s); last @ {1} -- served user's UNLOCK was filtered (stuck-Inactive). 1.1.0 clears this instantly; <1.1.0 waits on the reconcile." -f $dropUnlock.Count,$ld.ts)
-        }
-    }
-}
-
-# -- (4c) LIVE per-session lock state (multi-user / shared PC) ----------------
-# Every logged-in session: user, connect-state, and REAL lock flag
-# (WTSQuerySessionInformation WTSSessionInfoEx; SessionFlags at offset 16 -- the
-# union is 8-byte aligned, so offset 12 is SessionState, NOT the flag). The session
-# the agent SERVES should be the Active console one and UNLOCKED while the user works.
-try {
-    $sig = @"
-using System;using System.Runtime.InteropServices;
-public static class PFLk {
- [StructLayout(LayoutKind.Sequential)] public struct SI{ public uint Id; public IntPtr Name; public int State; }
- [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
- [DllImport("wtsapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int c);
- [DllImport("wtsapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern bool WTSQuerySessionInformationW(IntPtr h,uint s,int cls,out IntPtr b,out uint n);
- [DllImport("wtsapi32.dll")] public static extern void WTSFreeMemory(IntPtr p);
- static string[] ST=new string[]{"Active","Connected","ConnectQuery","Shadow","Disconnected","Idle","Listen","Reset","Down","Init"};
- public static string R(){
-  uint con=WTSGetActiveConsoleSessionId(); string o="console session="+con;
-  IntPtr p; int c; if(!WTSEnumerateSessionsW(IntPtr.Zero,0,1,out p,out c)) return o+" (enum failed)";
-  int sz=Marshal.SizeOf(typeof(SI));
-  for(int i=0;i<c;i++){ SI si=(SI)Marshal.PtrToStructure(new IntPtr(p.ToInt64()+i*sz),typeof(SI)); if(si.Id==0) continue;
-   string u=""; IntPtr b; uint n;
-   if(WTSQuerySessionInformationW(IntPtr.Zero,si.Id,5,out b,out n)&&b!=IntPtr.Zero){u=Marshal.PtrToStringUni(b);WTSFreeMemory(b);}
-   string lk="?"; if(WTSQuerySessionInformationW(IntPtr.Zero,si.Id,25,out b,out n)&&b!=IntPtr.Zero){int f=Marshal.ReadInt32(b,16);WTSFreeMemory(b);lk=(f==0?"LOCKED":f==1?"UNLOCKED":"UNKNOWN");}
-   string st=(si.State>=0&&si.State<ST.Length)?ST[si.State]:si.State.ToString();
-   o+=String.Format("\n    sid={0} user='{1}' state={2} lock={3}{4}",si.Id,u,st,lk,(si.Id==con?" <-CONSOLE":"")); }
-  WTSFreeMemory(p); return o; } }
-"@
-    if (-not ('PFLk' -as [type])) { Add-Type -TypeDefinition $sig -Language CSharp -ErrorAction Stop }
-    $sess = [PFLk]::R()
-    $sessHead = ($sess -split "`n")[0]
-    Check "Live per-session lock state" "INFO" $sessHead
-    foreach ($ln in ($sess -split "`n")) { if ($ln -match 'sid=') { Line $ln "DarkGray" } }
-} catch { Check "Live per-session lock state" "INFO" ("probe unavailable: {0}" -f $_.Exception.Message) }
-
-# -- (4d) dynamic idle threshold this device is using (from the config cache) --
-$cfgCache = 'C:\ProgramData\PiFocus\productivity_config.json'
-if (Test-Path -LiteralPath $cfgCache) {
-    try {
-        $pc = Get-Content -LiteralPath $cfgCache -Raw | ConvertFrom-Json
-        if ($null -ne $pc.idleThresholdSeconds) { Check "Dynamic idle threshold (cached)" "INFO" ("{0}s ({1:N0} min) -- from backend /agent/configurations" -f $pc.idleThresholdSeconds,($pc.idleThresholdSeconds/60.0)) }
-        else { Check "Dynamic idle threshold (cached)" "INFO" "idleThresholdSeconds not cached (pre-1.1.0 helper or config not fetched yet) -> 900s default" }
-    } catch { Check "Dynamic idle threshold (cached)" "INFO" "config cache unreadable" }
-}
-
-# daily_reports CONTENT analysis -- the KEY signal for "user shows Inactive
-# even though uploads succeed". Two independent signatures:
-#   (a) metrics:      near-zero totalActive + large totalIdle
-#   (b) applications: the "None" pseudo-app (Idle / Windows Locked / Sleep-
-#                     Standby) dominates while REAL apps captured almost no
-#                     time  -> capture-only-idle / stuck-Inactive.
-# Uses ONLY app-level name + totalSeconds; NEVER reads session identifiers /
-# window titles / urls (those are PII). Sets $Findings.InactiveOnly, which the
-# section-8 verdict uses to attribute an all-Idle day to a LOCAL cause rather
-# than misfiling it as a backend/mapping issue.
-if (Test-Path -LiteralPath $ReportsDir) {
-    $rp = @(Get-ChildItem $ReportsDir -Filter "*.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
-    if ($rp.Count -gt 0) {
-        try {
-            $rep = Get-Content -LiteralPath $rp[0].FullName -Raw -ErrorAction Stop | ConvertFrom-Json
-            $act = 0; $idle = 0
-            if ($rep.metrics) {
-                if ($null -ne $rep.metrics.totalActiveSeconds) { $act  = [int]$rep.metrics.totalActiveSeconds }
-                if ($null -ne $rep.metrics.totalIdleSeconds)   { $idle = [int]$rep.metrics.totalIdleSeconds }
-            }
-            # app-level split: name == "None" is the idle/locked/standby pseudo-app
-            $noneSec = 0; $realSec = 0; $realApps = 0
-            foreach ($a in @($rep.applications)) {
-                $sec = 0; if ($null -ne $a.totalSeconds) { $sec = [int]$a.totalSeconds }
-                if ("$($a.name)" -eq 'None') { $noneSec += $sec }
-                elseif ($sec -gt 0) { $realSec += $sec; $realApps++ }
-            }
-            $den = $act + $idle
-            $activePct = if ($den -gt 0) { [math]::Round(100.0 * $act / $den) } else { 0 }
-            # INACTIVE-ONLY = almost no REAL activity captured, yet plenty of idle/None.
-            $Findings.InactiveOnly = ( ($act -le 60 -and $idle -gt 300) -or ($realSec -lt 120 -and $noneSec -gt 600) )
-            $st = if ($Findings.InactiveOnly) { "WARN" } else { "INFO" }
-            $sig = if ($Findings.InactiveOnly) { "  <-- INACTIVE-ONLY: real-app capture ~0 while idle/None dominates (stuck-lock / old build / user genuinely away -> see verdict)" } else { "" }
-            Check "Latest daily_reports metrics" $st ("{0}: active={1}s idle={2}s ({3}% active) | real-apps={4} (activeAppSecs={5}s) idle/None={6}s{7}" -f `
-                $rp[0].Name,$act,$idle,$activePct,$realApps,$realSec,$noneSec,$sig)
-        } catch { Check "Latest daily_reports metrics" "INFO" ("could not parse {0}" -f $rp[0].Name) }
-    } else { Check "Latest daily_reports metrics" "INFO" "no daily_reports json files" }
-} else { Check "Latest daily_reports metrics" "INFO" "$ReportsDir missing" }
-
-# -- (5) F-01: device-token encryption at rest (TYPE ONLY, never the value) --
-$tokRaw = $null
-if ($ConsoleSid) {
-    try { $tp = Get-ItemProperty ("Registry::HKEY_USERS\{0}\{1}" -f $ConsoleSid,$HkcuHelper) -ErrorAction Stop; if ($null -ne $tp.DeviceApiKey) { $tokRaw = $tp.DeviceApiKey } } catch {}
-}
-if ($null -eq $tokRaw) {
-    try { $tp = Get-ItemProperty ("HKCU:\{0}" -f $HkcuHelper) -ErrorAction Stop; if ($null -ne $tp.DeviceApiKey) { $tokRaw = $tp.DeviceApiKey } } catch {}
-}
-if ($null -eq $tokRaw) {
-    Check "F-01 device-token encrypted at rest" "INFO" "DeviceApiKey not present (user not signed in) - cannot assess"
-} elseif ($tokRaw -is [byte[]]) {
-    Check "F-01 device-token encrypted at rest" "PASS" ("REG_BINARY / DPAPI-encrypted (F-01 present). length={0} bytes (value hidden)" -f $tokRaw.Length)
-} else {
-    $Findings.TokenPlaintext = $true
-    Check "F-01 device-token encrypted at rest" "WARN" ("REG_SZ PLAINTEXT (pre-F-01 build -- security regression). length={0} chars (value hidden). A REG_SZ alongside a running fixed helper can also indicate the deviceKeyStore plaintext/encrypted flap." -f ([string]$tokRaw).Length)
-}
-
-# -- (6) Electron 1.1.8 SHA freshness vs service-build.json manifest ---------
-$manPath = if ($ElectronBinDir) { Join-Path $ElectronBinDir 'service-build.json' } else { $null }
-if ($manPath -and (Test-Path -LiteralPath $manPath)) {
-    try {
-        $man = Get-Content -LiteralPath $manPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        Check "service-build.json manifest" "INFO" ("serviceVersion={0} env={1}" -f $man.serviceVersion,$man.env)
-        $manV = Convert-ToVersionOrNull $man.serviceVersion
-        if ($manV -and $manV -lt $ExpectedSvcVer) { $Findings.SvcVersionOld = $true; Check "Manifest serviceVersion >= 1.0.8" "WARN" ("{0} < {1}" -f $manV,$ExpectedSvcVer) }
-        elseif ($manV) { Check "Manifest serviceVersion >= 1.0.8" "PASS" ("{0}" -f $manV) }
-        foreach ($exe in @('WindowService.exe','HelperService.exe')) {
-            $onDisk = Join-Path $ElectronBinDir $exe
-            $entry = $null; if ($man.files) { $entry = $man.files.$exe }
-            if (-not $entry -or -not $entry.sha256) { Check "Freshness: $exe" "INFO" "no sha256 in manifest"; continue }
-            if (-not (Test-Path -LiteralPath $onDisk)) { Check "Freshness: $exe" "WARN" "listed in manifest but missing on disk"; continue }
+        # Build manifest (service-build.json): the sha256 of each binary in the SAME folder.
+        $EF.ManifestCheck = @()
+        foreach ($d in $dirs) {
+            $mp = Join-Path $d 'service-build.json'
+            if (-not (Test-Path -LiteralPath $mp)) { continue }
             try {
-                $diskHash = (Get-FileHash -LiteralPath $onDisk -Algorithm SHA256 -ErrorAction Stop).Hash
-                $manHash  = [string]$entry.sha256
-                if ($diskHash -ieq $manHash) { Check "Freshness: $exe" "PASS" "SHA256 matches manifest (app deployed the shipped binary)" }
-                else {
-                    $Findings.ShaStale = $true
-                    Check "Freshness: $exe" "WARN" ("SHA256 MISMATCH vs manifest -> stale / failed redeploy. disk={0}.. manifest={1}.." -f $diskHash.Substring(0,[Math]::Min(12,$diskHash.Length)),$manHash.Substring(0,[Math]::Min(12,$manHash.Length)))
+                $man = Get-Content -LiteralPath $mp -Raw | ConvertFrom-Json
+                foreach ($prop in $man.files.PSObject.Properties) {
+                    $want = [string]$prop.Value.sha256
+                    $cand = Join-Path $d $prop.Name
+                    $have = @($EF.Files | Where-Object { $_.Path -eq $cand }) | Select-Object -First 1
+                    if ($have -and $want -and $have.Sha256) { $EF.ManifestCheck += @{ File = $cand; Manifest = $mp; Version = $man.serviceVersion; Match = ($have.Sha256 -ieq $want) } }
                 }
-            } catch { Check "Freshness: $exe" "INFO" ("could not hash on-disk exe: {0}" -f $_.Exception.Message) }
+            } catch { Add-Gap ('manifest ' + $mp + ': ' + $_.Exception.Message) }
         }
-    } catch { Check "service-build.json manifest" "INFO" ("present but unparseable: {0}" -f $_.Exception.Message) }
-} else {
-    Check "Electron service-build.json manifest" "INFO" "not found (Intune topology, or app not installed) - SHA freshness N/A"
+        # The service starts the helper (and its DLLs) from the data folder: they must be
+        # the same build as the files next to the running service.
+        $EF.Skew = @()
+        if ($EF.SvcExe) {
+            $svcDir = Split-Path -Parent $EF.SvcExe
+            if ($svcDir -ne $e.DataDir) {
+                foreach ($hf in @($EF.Files | Where-Object { $_.Dir -eq $e.DataDir -and $_.Name -ne 'WindowService.exe' })) {
+                    $twin = @($EF.Files | Where-Object { $_.Dir -eq $svcDir -and $_.Name -eq $hf.Name }) | Select-Object -First 1
+                    if ($twin -and $twin.Sha256 -and $hf.Sha256 -and $twin.Sha256 -ne $hf.Sha256) { $EF.Skew += ('{0}: {1} in {2} but {3} next to the service' -f $hf.Name, $hf.Version, $e.DataDir, $twin.Version) }
+                }
+            }
+            # Other copies of the agent that the service does not use (an older install type).
+            $EF.Unused = @($EF.Files | Where-Object { $_.Name -eq 'WindowService.exe' -and $_.Dir -ne $svcDir -and $_.Dir -ne $e.DataDir } | ForEach-Object { '{0} ({1}, written {2})' -f $_.Dir, $_.Version, (Fmt-Time $_.Written) })
+        }
+        # Every signer we see on any PiFocus file (for a policy rule).
+        $EF.Signers = @($EF.Files | Where-Object { $_.Sig -eq 'Valid' -and $_.Signer } | ForEach-Object { $_.Signer } | Select-Object -Unique)
+    }
+
+    Step ($e.Name + ': registry') {
+        $EF.Hklm = @{}
+        $k = 'HKLM:\' + $e.Hklm
+        if (Test-Path -LiteralPath $k) {
+            $p = Get-ItemProperty -LiteralPath $k
+            foreach ($pr in $p.PSObject.Properties) { if ($pr.Name -notmatch '^PS') { $EF.Hklm[$pr.Name] = $pr.Value } }
+        }
+        $EF.UserKeys = @()
+        foreach ($pr in $Dev.Profiles) {
+            $root = 'Registry::HKEY_USERS\' + $pr.Sid + '\' + $e.Hkcu
+            if (-not (Test-Path -LiteralPath $root)) { continue }
+            foreach ($key in @(Get-Item -LiteralPath $root) + @(Get-ChildItem -LiteralPath $root -Recurse -ErrorAction SilentlyContinue)) {
+                # Get-ItemProperty, not $key.GetValue(): method calls on registry keys
+                # are refused in Constrained Language.
+                $props = $null
+                try { $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop } catch {}
+                foreach ($vn in $key.Property) {
+                    $v = $null
+                    if ($props) { $v = $props.$vn }
+                    $kind = if ($v -is [byte[]]) { 'binary' } elseif ($v -is [int] -or $v -is [long]) { 'number' } else { 'text' }
+                    $len = if ($v -is [byte[]]) { $v.Length } else { ([string]$v).Length }
+                    $rec = @{ Sid = $pr.Sid; Profile = $pr.Path; Key = ($key.Name -replace '^HKEY_USERS\\[^\\]+\\', 'HKU\<user>\'); Name = $vn; Kind = $kind; Length = $len; Value = $null; Raw = $null }
+                    if ($vn -match '(?i)apikey|token|secret|key$') { $rec.Raw = $v } else { $rec.Value = $v }
+                    $EF.UserKeys += $rec
+                }
+            }
+        }
+        $EF.Ifeo = @()
+        foreach ($x in 'WindowService.exe', 'HelperService.exe') {
+            $ik = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\' + $x
+            if (Test-Path -LiteralPath $ik) {
+                $p = Get-ItemProperty -LiteralPath $ik
+                $vals = @($p.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { $_.Name + '=' + $_.Value })
+                if ($vals.Count -gt 0) { $EF.Ifeo += ($x + ': ' + ($vals -join ', ')) }
+            }
+        }
+    }
+
+    Step ($e.Name + ': live state (pipe, events)') {
+        if (-not $script:Native) { return }
+        $r = [PFDiag]::Pipe($e.Pipe, '{"type":"GET_TRACKING_STATE"}', 4000)
+        $EF.PipeRaw = $r
+        if ($r.StartsWith('OK|')) {
+            $EF.PipeOk = $true
+            try {
+                $j = $r.Substring(3) | ConvertFrom-Json
+                $EF.PipeEnabled = $j.enabled
+                if ($j.changedAt -and [long]$j.changedAt -gt 0) { $EF.PipeChangedAt = ([datetime]'1970-01-01Z').AddSeconds([long]$j.changedAt) }
+            } catch {}
+        } else { $EF.PipeOk = $false; $EF.PipeError = $r.Substring(4) }
+        $EF.PauseEvent = [PFDiag]::EventState($e.PauseEvent)
+        $EF.ModeEvent = [PFDiag]::EventState($e.ModeEvent)
+        $EF.HelperMutex = [PFDiag]::MutexExists($e.HelperMutex)
+    }
 }
-# Electron app version (report + gate against 1.1.8)
-if ($ElectronAppExe -and (Test-Path -LiteralPath $ElectronAppExe)) {
-    $appVer = $null
-    try { $appVer = Convert-ToVersionOrNull ((Get-Item -LiteralPath $ElectronAppExe).VersionInfo.FileVersion) } catch {}
-    if ($appVer) {
-        if ($appVer -ge $ExpectedAppVer) { Check "Electron app version >= 1.1.8" "PASS" ("{0}" -f $appVer) }
-        else { Check "Electron app version >= 1.1.8" "WARN" ("{0} < {1} -- older desktop app; update to 1.1.8" -f $appVer,$ExpectedAppVer) }
-    } else { Check "Electron app version >= 1.1.8" "INFO" "could not read app FileVersion" }
+$script:Installed = @($script:Envs | Where-Object { $_.Installed })
+
+Step 'Processes' {
+    $Dev.Procs = @()
+    $all = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('WindowService.exe', 'HelperService.exe') -or $_.Name -like 'piFocus Business*' })
+    foreach ($p in $all) {
+        $owner = ''
+        try { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner; if ($o.User) { $owner = $o.Domain + '\' + $o.User } } catch {}
+        $envName = ''
+        foreach ($e in $script:Envs) {
+            $roots = @($e.DataDir, $e.InstallDir)
+            if ($e.F.SvcExe) { $roots += (Split-Path -Parent $e.F.SvcExe) }
+            foreach ($ai in @($e.F.AppInstalls)) { $roots += (Split-Path -Parent $ai.Exe) }
+            foreach ($r in $roots) { if ($r -and $p.ExecutablePath -and $p.ExecutablePath.ToLower().StartsWith($r.ToLower())) { $envName = $e.Name } }
+        }
+        $Dev.Procs += @{ Name = $p.Name; Pid = [int]$p.ProcessId; Parent = [int]$p.ParentProcessId; Session = [int]$p.SessionId
+                                       Path = $p.ExecutablePath; Started = $p.CreationDate; Owner = $owner; Env = $envName }
+    }
 }
 
-# -- (7) Authenticode signature of the running service exe -------------------
-if ($RelSvcExe -and (Test-Path -LiteralPath $RelSvcExe)) {
+#==============================================================================
+# 3. LOGS: agent (NDJSON), install / remediation, desktop app, Intune
+#==============================================================================
+function Get-StageFor { param([string]$Svc, [string]$Cat, [string]$Endpoint)
+    if ($Endpoint) {
+        if ($Endpoint -match '(?i)machine-key') { return 'key' }
+        if ($Endpoint -match '(?i)agent/state') { return 'control' }
+        if ($Endpoint -match '(?i)ingest|device-status|device-version') { return 'upload' }
+    }
+    $c = ([string]$Cat).ToLower()
+    if ($c -match '^sentry\.(.+)$') { $c = $matches[1] }
+    if ($c -match 'helper')                                            { return 'helper' }
+    if ($c -match '^(token|serial|machine|devicekey|key)|token|devicetoken') { return 'key' }
+    if ($c -match '^(state|websocket|socket|pipe|control|push|agentstate)|websocket') { return 'control' }
+    if ($c -match '^(api|activities|upload|ingest)|uploader')          { return 'upload' }
+    if ($c -match '^(crash|watchdog|lifecycle|startup|service)')       { if ($Svc -eq 'HelperService') { return 'helper' } return 'service' }
+    if ($c -match '^(tracking|pause|mode)')                            { return 'tracking' }
+    if ($c -match '^(session|dedupe|capture|idle|lock|input|appusage|report|daily|window|browser|email)|tracker') { return 'capture' }
+    if ($Svc -eq 'HelperService') { return 'helper' }
+    return 'service'
+}
+function Get-ApiPath { param([string]$Endpoint)
+    $p = ($Endpoint -split '\?')[0]
+    $p = $p -replace ('^' + [regex]::Escape($script:ApiPrefix)), ''
+    $segs = @($p -split '/' | ForEach-Object { if ($_ -match '\d' -and $_.Length -ge 6) { '{id}' } else { $_ } })
+    return ($segs -join '/')
+}
+function Get-ServerMessage { param([string]$Body)
+    if (-not $Body) { return '' }
+    $j = ConvertFrom-JsonText $Body
+    if ($j) {
+        $parts = @()
+        foreach ($k in 'code', 'message', 'error') { $v = $j.$k; if ($v -and -not ($v -is [bool]) -and -not ($v -is [System.Collections.IDictionary])) { $parts += [string]$v } }
+        if ($j.data -and ($j.data -is [System.Collections.IDictionary] -or $j.data -is [pscustomobject])) { foreach ($k in 'code', 'message') { $v = $j.data.$k; if ($v) { $parts += [string]$v } } }
+        if ($parts.Count -gt 0) { return Short (Hide-Secrets (($parts | Select-Object -Unique) -join ' - ')) 200 }
+    }
+    return Short (Hide-Secrets $Body) 160
+}
+function Get-DataText { param($Data)
+    if ($null -eq $Data) { return '' }
+    $pairs = @()
+    $keys = if ($Data -is [System.Collections.IDictionary]) { @($Data.Keys) } else { @($Data.PSObject.Properties | ForEach-Object { $_.Name }) }
+    foreach ($k in $keys) {
+        if ($k -match '(?i)requestBody|responseBody|token|key|secret|password|title|url|window') { continue }
+        $v = $Data.$k
+        if ($v -is [System.Collections.IDictionary] -or $v -is [array]) { continue }
+        $pairs += ($k + '=' + (Short ([string]$v) 80))
+    }
+    return ($pairs -join '; ')
+}
+
+foreach ($e in $script:Installed) {
+    $EF = $e.F
+    Step ($e.Name + ': agent logs (' + $e.MonDir + '\debugLogs)') {
+        $dir = Join-Path $e.MonDir 'debugLogs'
+        $EF.LogDir = $dir
+        $EF.Log = @{}
+        foreach ($svc in 'WindowService', 'HelperService') {
+            $EF.Log[$svc] = @{ First = $null; Last = $null; Lines = 0; Starts = @(); Versions = @{}; Files = 0; Bytes = 0 }
+        }
+        $EF.Http = @{}        # "METHOD path status" -> stats
+        $EF.Ingest = New-List # (time, status, version) for every activities POST
+        $EF.StateCalls = New-List
+        $EF.LastOkByPath = @{}    # path -> last 2xx (a later success means an earlier failure recovered)
+        $EF.LastInfoByCat = @{}   # "service|category" -> last normal line
+        $lastApplied = ''
+        $EF.Identity = $null
+        if (-not (Test-Path -LiteralPath $dir)) { return }
+        $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:Since } | Sort-Object Name)
+        foreach ($file in $files) {
+            $svc = if ($file.Name -match 'HelperService') { 'HelperService' } elseif ($file.Name -match 'WindowService') { 'WindowService' } else { 'other' }
+            if (-not $EF.Log.ContainsKey($svc)) { $EF.Log[$svc] = @{ First = $null; Last = $null; Lines = 0; Starts = @(); Versions = @{}; Files = 0; Bytes = 0 } }
+            $LogInfo = $EF.Log[$svc]
+            $LogInfo.Files++; $LogInfo.Bytes += $file.Length
+            $lastPid = $null
+            foreach ($line in (Read-Lines $file.FullName)) {
+                if ($line.Length -lt 20) { continue }
+                $o = ConvertFrom-JsonText $line
+                if (-not $o) { continue }
+                $t = To-Date $o.ts
+                if (-not $t -or $t -lt $script:Since) { continue }
+                $LogInfo.Lines++
+                if (-not $LogInfo.First -or $t -lt $LogInfo.First) { $LogInfo.First = $t }
+                if (-not $LogInfo.Last -or $t -gt $LogInfo.Last) { $LogInfo.Last = $t }
+                $ver = [string]$o.version
+                if ($ver -and -not $LogInfo.Versions.ContainsKey($ver)) { $LogInfo.Versions[$ver] = $t; Add-Change $t $e.Name 'version' ($svc + ' ' + $ver + ' first seen in its log') }
+                $pidv = [string]$o.pid
+                if ($pidv -and $pidv -ne $lastPid) {
+                    if ($lastPid) { $LogInfo.Starts += @{ Time = $t; Pid = $pidv; Version = $ver } }
+                    elseif ($LogInfo.Starts.Count -eq 0 -or $LogInfo.Starts[-1].Pid -ne $pidv) { $LogInfo.Starts += @{ Time = $t; Pid = $pidv; Version = $ver } }
+                    $lastPid = $pidv
+                }
+                $lvl = ([string]$o.level).ToUpper()
+                $cat = [string]$o.category
+                $msg = [string]$o.message
+                $ep = [string]$o.endpoint
+                $sc = $o.statusCode
+                if ($cat -eq 'serial.result' -and $o.data) { $EF.Identity = @{ Time = $t; Source = [string]$o.data.source } }
+                # HTTP calls and transport failures
+                if ($ep -or $cat -eq 'api.transport_fail') {
+                    $meth = [string]$o.method
+                    if (-not $meth -and $msg -match '^(GET|POST|PATCH|PUT|DELETE)\s') { $meth = $matches[1] }
+                    $path = if ($ep) { Get-ApiPath $ep } elseif ($msg -match '(?i)(activities|device-status|device-version|machine-key|agent/state)') { $matches[1] } else { '?' }
+                    $status = if ($null -ne $sc -and [string]$sc -ne '') { [int]$sc } else { 0 }
+                    $code = $null
+                    if ($o.data) { foreach ($ck in 'win32', 'lastError', 'gle', 'error', 'err') { $cv = $o.data.$ck; if ($cv -and (ConvertTo-Code $cv)) { $code = ConvertTo-Code $cv; break } } }
+                    $hk = '{0} {1} {2}' -f $meth, $path, $(if ($status) { $status } else { 'no answer' })
+                    $h = $EF.Http[$hk]
+                    if (-not $h) { $h = @{ Method = $meth; Path = $path; Status = $status; Count = 0; First = $t; Last = $t; Msg = ''; Code = $code }; $EF.Http[$hk] = $h }
+                    $h.Count++; if ($t -lt $h.First) { $h.First = $t }; if ($t -ge $h.Last) { $h.Last = $t }
+                    if ($status -ge 400 -and $o.responseBody) { $h.Msg = Get-ServerMessage ([string]$o.responseBody) }
+                    if ($code) { $h.Code = $code }
+                    if ($status -ge 200 -and $status -lt 300) { $EF.LastOkByPath[$path] = $t }
+                    if ($path -match 'ingest') { $EF.Ingest += @{ Time = $t; Status = $status; Version = $ver; Code = $code } }
+                    if ($path -match 'agent/state') { $EF.StateCalls += @{ Time = $t; Status = $status; Body = $(if ($status -ne 200) { Get-ServerMessage ([string]$o.responseBody) } else { '' }) } }
+                    if ($status -ge 400 -or $status -eq 0) {
+                        $txt = if ($status) { 'HTTP {0} on {1} {2}' -f $status, $meth, $path } else { 'no answer from the backend on {0} {1}' -f $meth, $path }
+                        if ($h.Msg -and $status) { $txt += ' - server said: ' + $h.Msg }
+                        $codes = @(); if ($code) { $codes += $code; $txt += ' - ' + (Get-CodeText $code) }
+                        $cls = if ($status -eq 401) { 'http-401' } elseif ($status -eq 403) { 'http-403' } elseif ($status -eq 404) { 'http-404' } elseif ($status -eq 429) { 'http-429' } elseif ($status -ge 500) { 'http-5xx' } elseif ($status -ge 400) { 'http-4xx' } else { '' }
+                        Add-Item -Env $e.Name -Stage (Get-StageFor $svc $cat $ep) -Sev 3 -Source ($svc + ' log') -Text $txt -Time $t -Codes $codes -Class $cls -Key ('{0}|http|{1}|{2}|{3}' -f $e.Name, $path, $status, $code)
+                    }
+                    continue
+                }
+                if ($lvl -in @('ERROR', 'WARN', 'WARNING', 'CRASH', 'FATAL')) {
+                    $sev = if ($lvl -eq 'WARN' -or $lvl -eq 'WARNING') { 2 } else { 3 }
+                    $dt = Get-DataText $o.data
+                    $codes = @()
+                    if ($o.data) { foreach ($ck in 'win32', 'lastError', 'gle', 'error', 'err', 'code', 'exitCode', 'hr', 'status', 'exceptionCode') { $cv = $o.data.$ck; $cn = ConvertTo-Code $cv; if ($cn -and $cn -ne 0) { $codes += $cn } } }
+                    $txt = '[' + $cat + '] ' + $msg
+                    if ($codes.Count -gt 0) { $txt += ' - ' + ((@($codes | Select-Object -Unique) | ForEach-Object { Get-CodeText $_ }) -join '; ') }
+                    # A pipe that "cannot be found" means the service was not running (or
+                    # restarting) at that moment, not a missing file.
+                    $cls = ''
+                    if (($cat + ' ' + $msg) -match '(?i)pipe|ipc' -and (@($codes) | Where-Object { $_ -in @(2, 109, 231, 232, 233, 535) })) { $cls = 'pipe-down' }
+                    Add-Item -Env $e.Name -Stage (Get-StageFor $svc $cat '') -Sev $sev -Source ($svc + ' log') -Text $txt -Time $t -Codes $codes -Class $cls -Detail $dt -Key ($e.Name + '|' + $svc + '|' + $lvl + '|' + $cat + '|' + (Get-Template $msg))
+                } elseif ($cat) {
+                    $EF.LastInfoByCat[$svc + '|' + $cat] = $t
+                }
+                # Things that change the agent's behaviour, for the timeline.
+                if ($cat -eq 'state.apply') {
+                    # only when the tracking state or mode really changes
+                    if ($o.data -and $o.data.tracking) {
+                        $now = 'tracking ' + $o.data.tracking + $(if ($o.data.mode) { ', mode ' + $o.data.mode } else { '' })
+                        if ($now -ne $lastApplied) { if ($lastApplied) { Add-Change $t $e.Name 'agent' ($svc + ': backend state applied: ' + $now + ' (was ' + $lastApplied + ')') }; $lastApplied = $now }
+                    }
+                } elseif ($cat -match '^(token\.replace|state\.rekey|tracking|watchdog\.stall|crash)' -or ($cat -eq 'helper.launch' -and $lvl -ne 'INFO')) {
+                    Add-Change $t $e.Name 'agent' ($svc + ': [' + $cat + '] ' + (Short $msg 160))
+                }
+            }
+        }
+        foreach ($svc in @($EF.Log.Keys)) {
+            $LogInfo = $EF.Log[$svc]
+            if ($LogInfo.Starts.Count -gt 1) { foreach ($s in $LogInfo.Starts | Select-Object -Skip 1) { Add-Change $s.Time $e.Name 'restart' ($svc + ' started (pid ' + $s.Pid + ')') } }
+        }
+        # Problems that cleared up by themselves: the same call succeeded later, or the
+        # same component logged normally again later.
+        $okTimes = { param($pat) foreach ($k in @($EF.LastOkByPath.Keys)) { if ($k -match $pat) { $EF.LastOkByPath[$k] } } }
+        # What "this part works again" looks like, per stage of the data path.
+        $health = @{
+            upload  = Get-Latest @(& $okTimes 'ingest|device-status')
+            control = Get-Latest (@(& $okTimes 'agent/state') + @($EF.LastInfoByCat['WindowService|websocket']))
+            key     = Get-Latest @(& $okTimes '^(?!.*machine-key)')
+        }
+        foreach ($it in @($script:Items | Where-Object { $_.Env -eq $e.Name -and $_.Last })) {
+            $kp = $it.Key -split '\|'
+            $cands = @($health[$it.Stage])
+            if ($it.Class -eq 'pipe-down') { $cands += @($health['control']) }
+            if ($kp.Count -ge 3 -and $kp[1] -eq 'http') {
+                $cands += @(& $okTimes ('(^|/)' + [regex]::Escape($kp[2].TrimStart('/')) + '$'))
+            } elseif ($kp.Count -ge 4 -and $kp[1] -match 'Service$') {
+                $cands += @($EF.LastInfoByCat[$kp[1] + '|' + $kp[3]])
+            }
+            $ok = Get-Latest $cands
+            if ($ok -and $ok -gt $it.Last) { $it.Recovered = $ok }
+        }
+    }
+
+    Step ($e.Name + ': daily reports (' + $e.MonDir + '\daily_reports)') {
+        $rd = Join-Path $e.MonDir 'daily_reports'
+        $EF.Reports = @(Get-ChildItem -LiteralPath $rd -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:Since } | Sort-Object Name)
+        if ($EF.Reports.Count -gt 0) { $EF.LastReportWrite = ($EF.Reports | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime }
+        $today = Join-Path $rd ((Get-Date).ToString('yyyy-MM-dd') + '.json')
+        if (Test-Path -LiteralPath $today) {
+            try {
+                $j = ConvertFrom-JsonText (Read-Text $today)
+                $act = 0; $idle = 0; $real = 0; $none = 0
+                if ($j.metrics) { if ($j.metrics.totalActiveSeconds) { $act = [int]$j.metrics.totalActiveSeconds }; if ($j.metrics.totalIdleSeconds) { $idle = [int]$j.metrics.totalIdleSeconds } }
+                foreach ($a in @($j.applications)) { $s = 0; if ($a.totalSeconds) { $s = [int]$a.totalSeconds }; if ([string]$a.name -eq 'None') { $none += $s } else { $real += $s } }
+                $EF.Today = @{ Active = $act; Idle = $idle; RealApps = $real; NoneApp = $none; Written = (Get-Item -LiteralPath $today).LastWriteTime }
+            } catch { Add-Gap ($e.Name + ' daily report today: ' + $_.Exception.Message) }
+        }
+        $have = @{}; foreach ($r in $EF.Reports) { $have[$r.BaseName] = $true }
+        $EF.MissingDays = @()
+        for ($i = 1; $i -le (Min2 $Days 14); $i++) {
+            $d = (Get-Date).AddDays(-$i)
+            if ($d.DayOfWeek -in @('Saturday', 'Sunday')) { continue }
+            if (-not $have.ContainsKey($d.ToString('yyyy-MM-dd'))) { $EF.MissingDays += $d.ToString('yyyy-MM-dd ddd') }
+        }
+    }
+
+    Step ($e.Name + ': install and remediation logs') {
+        $EF.InstallRuns = @()
+        $EF.MaintLogs = @()
+        $ld = Join-Path $e.DataDir 'Logs'
+        foreach ($lf in @(Get-ChildItem -LiteralPath $ld -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
+            $EF.MaintLogs += $lf.FullName
+            $lines = @(Get-Content -LiteralPath $lf.FullName -ErrorAction SilentlyContinue)
+            for ($n = 0; $n -lt $lines.Count; $n++) {
+                $ln = $lines[$n]
+                if ($ln -notmatch '^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\S*\s+\[?([A-Za-z]+)\]?:?\s+(.*)$') { continue }
+                $t = To-Date $matches[1]; $lvl = $matches[2].ToUpper(); $msg = $matches[3]
+                if ($msg -match '^Target Version:\s*(\S+)') {
+                    $ok = $false
+                    for ($m = $n + 1; $m -lt (Min2 ($n + 60) $lines.Count); $m++) { if ($lines[$m] -match 'Installed Successfully') { $ok = $true; break }; if ($lines[$m] -match 'Target Version:') { break } }
+                    $EF.InstallRuns += @{ Time = $t; Version = $matches[1]; Ok = $ok; Log = $lf.Name }
+                    continue
+                }
+                if (-not $t -or $t -lt $script:Since) { continue }
+                if ($lvl -match '^(ERROR|WARN|WARNING|FAIL|FAILED)$') {
+                    Add-Item -Env $e.Name -Stage 'install' -Sev $(if ($lvl -match 'ERROR|FAIL') { 3 } else { 2 }) -Source $lf.Name -Text $msg -Time $t
+                }
+                if ($lf.Name -match '(?i)remediat' -and $msg -match '(?i)restart|reinstall|repair|remediat|started') { Add-Change $t $e.Name 'remediation' ($lf.Name + ': ' + (Short $msg 160)) }
+            }
+        }
+        foreach ($r in $EF.InstallRuns) {
+            if ($r.Time -ge $script:Since.AddDays(-60)) { Add-Change $r.Time $e.Name 'install' ('install.ps1 installed ' + $r.Version + $(if ($r.Ok) { '' } else { ' (the run did NOT finish)' })) }
+        }
+        # File write times are install times too (desktop app, hand copies).
+        foreach ($f in @($EF.WsFile, $EF.HsFile) | Where-Object { $_ }) { Add-Change $f.Written $e.Name 'install' ($f.Name + ' ' + $f.Version + ' written to ' + $f.Dir + ' (' + $f.Sig + ')') }
+        foreach ($ai in $EF.AppInstalls) { Add-Change $ai.Written $e.Name 'install' ('desktop app ' + $ai.Version + ' written (' + $ai.Profile + ')') }
+    }
+
+    Step ($e.Name + ': desktop app logs') {
+        $EF.AppLogs = @()
+        foreach ($p in $Dev.Profiles) {
+            $ud = Join-Path $p.Path ('AppData\Roaming\' + $e.AppDirName)
+            foreach ($lf in @(Get-ChildItem -LiteralPath $ud -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:Since })) {
+                $EF.AppLogs += $lf.FullName
+                foreach ($ln in (Read-Lines $lf.FullName)) {
+                    if ($ln -notmatch '^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[^\]]*\]\s*\[(error|warn|warning)\]\s*(.*)$') { continue }
+                    $t = To-Date $matches[1]
+                    if (-not $t -or $t -lt $script:Since) { continue }
+                    $msg = $matches[3]
+                    $stage = if ($msg -match '(?i)service|install|helper|elevat|uac|sudo|binar|freshness|sc\.exe') { 'install' } elseif ($msg -match '(?i)pause|resume|tracking') { 'tracking' } elseif ($msg -match '(?i)token|auth|login|401|device ?key|serial') { 'key' } else { 'app' }
+                    Add-Item -Env $e.Name -Stage $stage -Sev $(if ($matches[2] -eq 'error') { 3 } else { 2 }) -Source ('desktop app log (' + (Split-Path $p.Path -Leaf) + ')') -Text $msg -Time $t
+                }
+            }
+            foreach ($cd in 'Crashpad\reports', 'Crashpad\completed', 'Crash Reports\reports') {
+                $dumps = @(Get-ChildItem -LiteralPath (Join-Path $ud $cd) -Filter '*.dmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:Since })
+                foreach ($dm in $dumps) { Add-Item -Env $e.Name -Stage 'app' -Sev 2 -Source 'desktop app crash dump' -Text ('the desktop app crashed (' + $dm.Name + ')') -Time $dm.LastWriteTime -Key ($e.Name + '|appcrash') }
+            }
+        }
+        # Service-install batch logs the desktop app writes to the user's TEMP.
+        foreach ($p in $Dev.Profiles) {
+            foreach ($bl in @(Get-ChildItem -LiteralPath (Join-Path $p.Path 'AppData\Local\Temp') -Filter 'pifocus_*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:Since })) {
+                $EF.AppLogs += $bl.FullName
+                foreach ($ln in @(Get-Content -LiteralPath $bl.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match '(?i)fail|error|denied|cannot|not found' })) {
+                    Add-Item -Env (Get-EnvOf $ln $e.Name) -Stage 'install' -Sev 3 -Source ('service install batch log ' + $bl.Name) -Text $ln -Time $bl.LastWriteTime
+                }
+            }
+        }
+    }
+}
+
+Step 'Intune Management Extension logs' {
+    $Dev.Ime = @()
+    $dir = 'C:\ProgramData\Microsoft\IntuneManagementExtension\Logs'
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $script:Since.AddDays(-7) })
+    if ($files.Count -eq 0) { return }
+    $hits = @(Select-String -LiteralPath ($files | ForEach-Object { $_.FullName }) -Pattern 'pifocus' -SimpleMatch -ErrorAction SilentlyContinue)
+    $ids = @($hits | ForEach-Object { [regex]::Matches($_.Line, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') | ForEach-Object { $_.Value.ToLower() } } | Group-Object | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { $_.Name })
+    $pat = 'pifocus'
+    if ($ids.Count -gt 0) { $pat = '(?i)pifocus|' + ($ids -join '|') } else { $pat = '(?i)pifocus' }
+    $rel = @(Select-String -LiteralPath ($files | ForEach-Object { $_.FullName }) -Pattern $pat -ErrorAction SilentlyContinue)
+    foreach ($h in $rel) {
+        $l = $h.Line
+        $msg = $l; $t = $null
+        if ($l -match '<!\[LOG\[(.*)\]LOG\]!>.*time="(\d{1,2}:\d{2}:\d{2})[^"]*"\s+date="(\d{1,2})-(\d{1,2})-(\d{4})"') {
+            $msg = $matches[1]
+            try { $t = Get-Date -Year ([int]$matches[5]) -Month ([int]$matches[3]) -Day ([int]$matches[4]) -Hour ([int]($matches[2] -split ':')[0]) -Minute ([int]($matches[2] -split ':')[1]) -Second ([int]($matches[2] -split ':')[2]) } catch {}
+        }
+        if ($msg -notmatch '(?i)exit ?code|error|fail|detect|enforcement|install|success|applicab|download|hash|timeout|result|status|0x[0-9a-f]{8}') { continue }
+        $Dev.Ime += @{ Time = $t; File = $h.Filename; Text = (Hide-Secrets (Short $msg 300)) }
+    }
+    $Dev.Ime = @($Dev.Ime | Sort-Object { $_.Time })
+    foreach ($x in $Dev.Ime) {
+        if ($x.Text -match '(?i)\b(error|fail(ed|ure)?)\b|exit ?code[^0-9]*[1-9]|0x8[0-9a-f]{7}') {
+            Add-Item -Env (Get-EnvOf $x.Text '*') -Stage 'install' -Sev 2 -Source ('Intune (' + $x.File + ')') -Text $x.Text -Time $x.Time
+        }
+        if ($x.Text -match '(?i)install(ed|ation)? (completed|succeeded|success)|detected app|exit ?code') { Add-Change $x.Time (Get-EnvOf $x.Text '*') 'intune' ('Intune: ' + (Short $x.Text 160)) }
+    }
+}
+
+#==============================================================================
+# 4. WINDOWS EVENT LOGS: every entry that names PiFocus, plus device changes
+#==============================================================================
+Step ('Windows event logs: every PiFocus mention, last ' + $Days + ' days') {
+    $Dev.EventLogsRead = 0
+    $Dev.EventsMatched = 0
+    $full = @('System', 'Application', 'Microsoft-Windows-CodeIntegrity/Operational', 'Microsoft-Windows-AppLocker/EXE and DLL',
+              'Microsoft-Windows-AppLocker/MSI and Script', 'Microsoft-Windows-Windows Defender/Operational', 'Microsoft-Windows-SmartScreen/Debug',
+              'Microsoft-Windows-Security-Mitigations/KernelMode', 'Microsoft-Windows-Security-Mitigations/UserMode')
+    # PowerShell's own logs record script text (this script, install.ps1), not what the agent did: skipped.
+    $logs = @(Get-WinEvent -ListLog * -ErrorAction SilentlyContinue | Where-Object { $_.IsEnabled -and $_.RecordCount -gt 0 -and $_.LastWriteTime -and $_.LastWriteTime -ge $script:Since -and $_.LogName -notmatch '(?i)powershell' })
+    foreach ($lg in $logs) {
+        $isFull = $full -contains $lg.LogName
+        $flt = @{ LogName = $lg.LogName; StartTime = $script:Since }
+        if (-not $isFull) { $flt.Level = @(1, 2, 3) }
+        $evs = @()
+        try { $evs = @(Get-WinEvent -FilterHashtable $flt -MaxEvents 40000 -ErrorAction Stop) } catch { continue }
+        $Dev.EventLogsRead++
+        foreach ($ev in $evs) {
+            $props = ''
+            try { $props = (@($ev.Properties | ForEach-Object { [string]$_.Value }) -join ' | ') } catch {}
+            if ($props -notmatch $script:OurRx) { continue }
+            # The desktop app is Chromium-based: its sandboxed child processes are kept
+            # away from win32k by design, which Windows logs as a "block". Not a fault.
+            if ($lg.LogName -match 'Security-Mitigations' -and $props -match '(?i)piFocus Business') { continue }
+            if ($ev.ProviderName -eq 'Service Control Manager' -and $ev.Id -eq 7036) {
+                # running/stopped notices: kept for the timeline only
+                Add-Change $ev.TimeCreated (Get-EnvOf $props) 'service-state' ('service state: ' + (Short $ev.Message 140))
+                continue
+            }
+            $Dev.EventsMatched++
+            $msg = ''
+            try { $msg = [string]$ev.Message } catch {}
+            if (-not $msg) { $msg = $props }
+            $first = (@($msg -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 3) -join ' '
+            $codes = @(Find-Codes ($msg + ' ' + $props))
+            if ($ev.ProviderName -eq 'Service Control Manager' -and $ev.Properties.Count -ge 2) { $c2 = ConvertTo-Code ([string]$ev.Properties[1].Value); if ($c2) { $codes += $c2 } }
+            $envName = Get-EnvOf $props
+            $stage = 'other'
+            if ($lg.LogName -match 'CodeIntegrity|AppLocker|Defender|SmartScreen|Security-Mitigations') { $stage = 'allowed' }
+            elseif ($ev.ProviderName -eq 'Service Control Manager') { $stage = 'service'; if ($ev.Id -in @(7045, 7040)) { Add-Change $ev.TimeCreated $envName 'install' ('service config: ' + (Short $first 160)) } }
+            elseif ($props -match '(?i)helperservice') { $stage = 'helper' }
+            elseif ($props -match '(?i)windowservice') { $stage = 'service' }
+            elseif ($ev.ProviderName -match '(?i)installer') { $stage = 'install'; Add-Change $ev.TimeCreated $envName 'install' ('Windows Installer: ' + (Short $first 160)) }
+            $sev = switch ([int]$ev.Level) { 1 { 3 } 2 { 3 } 3 { 2 } default { 1 } }
+            $cls = Get-Class $codes $msg
+            if ($cls -in @('policy-block', 'av-block')) { $stage = 'allowed'; if ($sev -lt 3) { $sev = 3 } }
+            if ($stage -eq 'allowed' -and $sev -lt 2 -and $cls -eq '') { $sev = 1 }
+            $decoded = @(Expand-Codes $codes | Where-Object { $_ -ge 2 } | Select-Object -First 3 | ForEach-Object { Get-CodeText $_ })
+            $text = $first
+            if ($decoded.Count -gt 0) { $text += ' [codes: ' + ($decoded -join '; ') + ']' }
+            $src = '{0} / {1} {2}' -f $lg.LogName, $ev.ProviderName, $ev.Id
+            Add-Item -Env $envName -Stage $stage -Sev $sev -Source $src -Text $text -Time $ev.TimeCreated -Codes $codes -Class $cls `
+                     -Key ($envName + '|ev|' + $lg.LogName + '|' + $ev.ProviderName + '|' + $ev.Id + '|' + (Get-Template $first))
+        }
+    }
+}
+
+Step 'Windows event logs: device changes (restarts, sleep, sign-ins, updates, policies)' {
+    $q = @(
+        @{ L = 'System'; P = 'EventLog'; I = @(6005, 6006, 6008) },
+        @{ L = 'System'; P = 'Microsoft-Windows-Kernel-Power'; I = @(41, 42, 107, 506, 507) },
+        @{ L = 'System'; P = 'User32'; I = @(1074) },
+        @{ L = 'System'; P = 'Microsoft-Windows-Power-Troubleshooter'; I = @(1) },
+        @{ L = 'System'; P = 'Microsoft-Windows-Winlogon'; I = @(7001, 7002) },
+        @{ L = 'System'; P = 'Microsoft-Windows-WindowsUpdateClient'; I = @(19, 20) },
+        @{ L = 'System'; P = 'Microsoft-Windows-Kernel-General'; I = @(1) },
+        @{ L = 'Microsoft-Windows-NetworkProfile/Operational'; P = $null; I = @(10000, 10001) }
+    )
+    $sidName = @{}; foreach ($p in $Dev.Profiles) { $sidName[$p.Sid] = Split-Path $p.Path -Leaf }
+    foreach ($x in $q) {
+        $flt = @{ LogName = $x.L; Id = $x.I; StartTime = $script:Since }
+        if ($x.P) { $flt.ProviderName = $x.P }
+        $evs = @()
+        try { $evs = @(Get-WinEvent -FilterHashtable $flt -MaxEvents 3000 -ErrorAction Stop) } catch { continue }
+        foreach ($ev in $evs) {
+            $t = $ev.TimeCreated
+            switch ($ev.ProviderName) {
+                'EventLog' { if ($ev.Id -eq 6005) { Add-Change $t '*' 'boot' 'Windows started' } elseif ($ev.Id -eq 6006) { Add-Change $t '*' 'shutdown' 'Windows shut down cleanly' } else { Add-Change $t '*' 'shutdown' 'Windows had shut down unexpectedly (crash or power loss)' } }
+                'Microsoft-Windows-Kernel-Power' {
+                    if ($ev.Id -eq 41) { Add-Change $t '*' 'shutdown' 'Windows restarted without shutting down cleanly (Kernel-Power 41)' }
+                    elseif ($ev.Id -in @(42, 506)) { Add-Change $t '*' 'sleep' 'sleep / standby' }
+                    else { Add-Change $t '*' 'wake' 'woke from sleep / standby' }
+                }
+                'User32' { Add-Change $t '*' 'shutdown' ('restart/shutdown requested: ' + (Short ([string]$ev.Message) 150)) }
+                'Microsoft-Windows-Power-Troubleshooter' { Add-Change $t '*' 'wake' 'woke from sleep' }
+                'Microsoft-Windows-Winlogon' {
+                    $sid = ''; try { $sid = [string]$ev.Properties[1].Value } catch {}
+                    $who = if ($sidName.ContainsKey($sid)) { $sidName[$sid] } else { $sid }
+                    Add-Change $t '*' $(if ($ev.Id -eq 7001) { 'logon' } else { 'logoff' }) ($(if ($ev.Id -eq 7001) { 'user signed in: ' } else { 'user signed out: ' }) + $who)
+                }
+                'Microsoft-Windows-WindowsUpdateClient' {
+                    # 19: [0]=title. 20: [0]=error code, [1]=title. Daily Defender signature and
+                    # Store app updates are left out: they do not touch services.
+                    $title = ''; $err = ''
+                    try { if ($ev.Id -eq 19) { $title = [string]$ev.Properties[0].Value } else { $err = Get-CodeText ([string]$ev.Properties[0].Value); $title = [string]$ev.Properties[1].Value } } catch {}
+                    if ($title -match '(?i)Security Intelligence Update|KB2267602' -or $title -notmatch '(?i)\bKB\d{6,}') { break }
+                    Add-Change $t '*' 'windows-update' ($(if ($ev.Id -eq 19) { 'Windows Update installed: ' } else { 'Windows Update FAILED (' + $err + '): ' }) + (Short $title 140))
+                }
+                'Microsoft-Windows-Kernel-General' {
+                    try {
+                        # Reason 2 = resynced from the hardware clock after sleep: not a real change.
+                        $nt = [datetime]$ev.Properties[0].Value; $ot = [datetime]$ev.Properties[1].Value
+                        $why = 0; try { $why = [int]$ev.Properties[3].Value } catch {}
+                        $who = ''; try { $who = Split-Path -Leaf ([string]$ev.Properties[4].Value) } catch {}
+                        if ($why -ne 2 -and (Abs1 ($nt - $ot).TotalMinutes) -ge 2) { Add-Change $t '*' 'clock' ('system clock changed by {0:N0} min{1}' -f ($nt - $ot).TotalMinutes, $(if ($who) { ' (by ' + $who + ')' } else { '' })) }
+                    } catch {}
+                }
+                default { $nm = ''; try { $nm = [string]$ev.Properties[0].Value } catch {}; Add-Change $t '*' 'network' ($(if ($ev.Id -eq 10000) { 'network connected: ' } else { 'network disconnected: ' }) + $nm) }
+            }
+        }
+    }
+    # App Control policies: first and last activation seen (event 3099 at every boot/refresh).
+    $Dev.PolicyHistory = @()
     try {
-        $sg = Get-AuthenticodeSignature -FilePath $RelSvcExe -ErrorAction Stop
-        $subj = if ($sg.SignerCertificate) { $sg.SignerCertificate.Subject } else { "<none>" }
-        $cn = ""; if ($subj -match 'CN=("?)([^,"]+)\1') { $cn = $matches[2].Trim() }
-        if     ($sg.Status -eq 'Valid' -and $cn -match 'PHYSICSWALLAH') { Check "Service binary signature" "PASS" ("Valid | {0}" -f $cn) }
-        elseif ($sg.Status -eq 'Valid')     { Check "Service binary signature" "WARN" ("Valid but signer='{0}' (expected 'PHYSICSWALLAH LIMITED')" -f $cn) }
-        elseif ($sg.Status -eq 'NotSigned') { Check "Service binary signature" "WARN" "NOT SIGNED - not an official PhysicsWallah build (or tampered)" }
-        else   { Check "Service binary signature" "WARN" ("{0} | {1}" -f $sg.Status,$subj) }
-    } catch { Check "Service binary signature" "INFO" $_.Exception.Message }
+        $pe = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3099 } -MaxEvents 20000 -ErrorAction Stop)
+        $logStart = ($pe | Sort-Object TimeCreated | Select-Object -First 1).TimeCreated
+        $seen = @{}
+        foreach ($ev in $pe) {
+            $n = ''
+            try { $n = [string]$ev.Properties[1].Value } catch {}
+            if (-not $n) { continue }
+            if (-not $seen.ContainsKey($n)) { $seen[$n] = @{ First = $ev.TimeCreated; Last = $ev.TimeCreated } }
+            if ($ev.TimeCreated -lt $seen[$n].First) { $seen[$n].First = $ev.TimeCreated }
+            if ($ev.TimeCreated -gt $seen[$n].Last) { $seen[$n].Last = $ev.TimeCreated }
+        }
+        foreach ($n in $seen.Keys) {
+            $atStart = (($seen[$n].First - $logStart).TotalHours -lt 24)
+            $Dev.PolicyHistory += @{ Name = $n; First = $seen[$n].First; Last = $seen[$n].Last; AtLogStart = $atStart }
+            if (-not $atStart -and $n -notmatch '^(Microsoft Windows|Windows )') { Add-Change $seen[$n].First '*' 'policy' ('App Control policy "' + $n + '" first active') }
+        }
+    } catch {}
 }
 
-#============================================================================ 7g
-Section "1.3.1 RELEASE VERIFICATION -- KEY REPLACE + INGEST BACKOFF + STANDBY WATCHDOG + SOCKET TOKEN"
-# What the 1.3.1 agent changed that can be seen on a device (READ-ONLY):
-#   * A 401 on /agent/state no longer pauses the device forever.
-#       "Invalid device token" (device reassigned, key revoked) -> the service
-#       fetches a fresh machine-key and carries on [token.replace, state.rekey];
-#       the helper picks the new key up [token.reload].
-#       "Device is no longer assigned" -> the service pauses tracking and keeps
-#       polling; it resumes by itself once IT assigns the device
-#       [state.apply "401 -> tracking paused", data.reason = unassigned].
-#   * Ingest 5xx -> the helper backs off 2..30 min and KEEPS the rows [activities.backoff].
-#   * The main-loop stall watchdog ignores sleep/standby [watchdog.suspend];
-#     a real stall still restarts the service [watchdog.stall].
-#   * The push socket uses the registry token when the helper has not handed
-#     one over yet [websocket.token_registry].
-#   * crashpad_handler.exe is no longer shipped; install.ps1 1.3.1 deletes it.
-$ExpectedSvcVer131 = [version]"1.3.1"
+Step 'Crash reports (Windows Error Reporting)' {
+    $roots = @('C:\ProgramData\Microsoft\Windows\WER\ReportArchive', 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue')
+    foreach ($p in $Dev.Profiles) { $roots += (Join-Path $p.Path 'AppData\Local\Microsoft\Windows\WER\ReportArchive'), (Join-Path $p.Path 'AppData\Local\Microsoft\Windows\WER\ReportQueue') }
+    $Dev.Wer = @()
+    foreach ($r in $roots) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)windowservice|helperservice|pifocus|pi-focus' })) {
+            $wf = Get-ChildItem -LiteralPath $d.FullName -Filter '*.wer' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $wf) { continue }
+            $h = @{}
+            try {
+                $txt = Read-Text $wf.FullName -Unicode
+                foreach ($ln in ($txt -split "[`r`n]+")) { if ($ln -match '^([^=]+)=(.*)$') { $h[$matches[1].Trim()] = $matches[2].Trim() } }
+            } catch { continue }
+            $sig = @{}
+            for ($i = 0; $i -lt 40; $i++) { if ($h.ContainsKey("Sig[$i].Name")) { $sig[$h["Sig[$i].Name"]] = $h["Sig[$i].Value"] } }
+            $t = $wf.LastWriteTime
+            if ($h.EventTime) { try { $t = [datetime]::FromFileTime([long]$h.EventTime) } catch {} }
+            if ($t -lt $script:Since) { continue }
+            $app = if ($sig['Application Name']) { $sig['Application Name'] } else { $h.AppName }
+            $rec = @{ Time = $t; Type = $h.EventType; App = $app; AppVer = $sig['Application Version']; Module = $sig['Fault Module Name']
+                                      ModVer = $sig['Fault Module Version']; Code = $sig['Exception Code']; Offset = $sig['Exception Offset']; Path = $d.FullName }
+            $Dev.Wer += $rec
+            $codes = @(); $cn = ConvertTo-Code ('0x' + $rec.Code); if ($cn) { $codes += $cn }
+            $cls = 'crash'
+            if ($rec.Module -match '(?i)^(msvcp140|vcruntime140|vcruntime140_1|ucrtbase)\.dll$') { $cls = 'crt-skew' }
+            $what = if ($h.EventType -match '(?i)hang') { 'stopped responding (hang)' } else { 'crashed' }
+            $txt = '{0} {1} {2} in {3} {4} at offset 0x{5}' -f $app, $rec.AppVer, $what, $rec.Module, $rec.ModVer, $rec.Offset
+            if ($cn) { $txt += ' - ' + (Get-CodeText $cn) }
+            $stage = if ($app -match '(?i)helper') { 'helper' } else { 'service' }
+            Add-Item -Env (Get-EnvOf $d.FullName 'prod') -Stage $stage -Sev 3 -Source 'Windows Error Reporting' -Text $txt -Time $t -Codes $codes -Class $cls `
+                     -Key ('wer|' + $app + '|' + $rec.AppVer + '|' + $rec.Module + '|' + $rec.Code + '|' + $rec.Offset)
+        }
+    }
+}
 
-function Get-EventTimeUtc { param($e)
-    # Windows PowerShell 5.1 keeps 'ts' as a string; PowerShell 7 turns it into a DateTime.
+#==============================================================================
+# 5. SECURITY: App Control, AppLocker, Smart App Control, antivirus, firewall
+#==============================================================================
+Step 'Security policies and antivirus' {
     try {
-        if ($e.ts -is [datetime]) { return $e.ts.ToUniversalTime() }
-        return [datetime]::Parse([string]$e.ts, [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
-    } catch { return [datetime]::MinValue }
-}
-function Get-AgentEvents { param([string]$Svc)
-    $list = New-Object System.Collections.Generic.List[object]
-    $fs = @(Get-ChildItem $DebugLogDir -Filter "*-$Svc.json" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 2 | Sort-Object LastWriteTime)
-    foreach ($f in $fs) { foreach ($o in (Read-NdjsonTail $f.FullName 6000)) { $list.Add($o) } }
-    return ,$list
-}
-
-# -- (1) versions: service >= 1.3.1, helper on the same build ------------------
-if ($svcVer) {
-    if ($svcVer -ge $ExpectedSvcVer131) { Check "Service version >= 1.3.1" "PASS" ("{0}" -f $svcVer) }
-    else {
-        $Findings.SvcBelow131 = $true
-        Check "Service version >= 1.3.1" "WARN" ("{0} < 1.3.1 -- after a device reassign or a revoked key this build pauses the device until it is reinstalled. Redeploy 1.3.1." -f $svcVer)
+        $sac = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction Stop).VerifiedAndReputablePolicyState
+        $Dev.SmartAppControl = switch ($sac) { 0 { 'off' } 1 { 'ON (blocks files without a valid signature or cloud reputation)' } 2 { 'evaluation (audit only)' } default { 'not reported' } }
+        $Dev.SacOn = ($sac -eq 1)
+    } catch { $Dev.SmartAppControl = 'not reported' }
+    $Dev.CiPolicies = @()
+    $ct = Join-Path $env:WINDIR 'System32\CiTool.exe'
+    if (Test-Path -LiteralPath $ct) {
+        try {
+            $raw = (& $ct -lp -json 2>$null | Out-String)
+            $i = $raw.IndexOf('{'); $k = $raw.LastIndexOf('}')
+            if ($i -ge 0 -and $k -gt $i) {
+                $lp = $raw.Substring($i, $k - $i + 1) | ConvertFrom-Json
+                foreach ($p in @($lp.Policies)) {
+                    if (-not $p.IsEnforced) { continue }
+                    $sys = [bool]$p.IsSystemPolicy
+                    if ($sys -and $p.FriendlyName -notlike 'VerifiedAndReputable*') { continue }
+                    $audit = (@($p.PolicyOptions) -contains 'Enabled:Audit Mode')
+                    $Dev.CiPolicies += @{ Name = $(if ($p.FriendlyName) { $p.FriendlyName } else { $p.PolicyID }); Audit = $audit; System = $sys }
+                }
+            }
+        } catch { Add-Gap ('CiTool: ' + $_.Exception.Message) }
     }
-} else { Check "Service version >= 1.3.1" "INFO" "service FileVersion not readable" }
-if ($Findings.HelperExe) {
-    $hlpVer = $null
-    try { $hlpVer = Convert-ToVersionOrNull ((Get-Item -LiteralPath $HelperExe).VersionInfo.FileVersion) } catch {}
-    if ($hlpVer -and $svcVer) {
-        if ($hlpVer -eq $svcVer) { Check "Helper on the same build as the service" "PASS" ("{0}" -f $hlpVer) }
-        else { Check "Helper on the same build as the service" "WARN" ("HelperService {0} vs WindowService {1} -- partial update (a file was locked or restored during install). Reinstall." -f $hlpVer,$svcVer) }
-    }
-}
-
-# -- (2) crashpad_handler.exe (no longer shipped since 1.3.1) ------------------
-$cpDirs = @($AgentDir, $HelperDir)
-if ($RelSvcExe) { $cpDirs += (Split-Path -Parent $RelSvcExe) }
-$cpLeft = @($cpDirs | Select-Object -Unique | ForEach-Object { Join-Path $_ 'crashpad_handler.exe' } | Where-Object { Test-Path -LiteralPath $_ })
-if ($cpLeft.Count -eq 0) { Check "crashpad_handler.exe" "PASS" "not present (1.3.1 no longer ships it)" }
-elseif ($svcVer -and $svcVer -ge $ExpectedSvcVer131) { Check "crashpad_handler.exe" "INFO" ("leftover from an older build: {0} -- harmless; the 1.3.1 install.ps1 removes it on its next run" -f ($cpLeft -join ', ')) }
-else { Check "crashpad_handler.exe" "INFO" ("present ({0}) -- shipped by builds before 1.3.1" -f ($cpLeft -join ', ')) }
-
-# -- (3) HelperService signature (a 1.3.1 prod package signs every exe/dll) ---
-if ($Findings.HelperExe) {
+    $Dev.CiEnforcing = @($Dev.CiPolicies | Where-Object { -not $_.Audit })
+    # AppLocker: which rule collections are enforced, and would they allow our files?
+    $Dev.AppLocker = @()
     try {
-        $hsg = Get-AuthenticodeSignature -FilePath $HelperExe -ErrorAction Stop
-        $hsubj = if ($hsg.SignerCertificate) { $hsg.SignerCertificate.Subject } else { "<none>" }
-        $hcn = ""; if ($hsubj -match 'CN=("?)([^,"]+)\1') { $hcn = $matches[2].Trim() }
-        if     ($hsg.Status -eq 'Valid' -and $hcn -match 'PHYSICSWALLAH') { Check "Helper binary signature" "PASS" ("Valid | {0}" -f $hcn) }
-        elseif ($hsg.Status -eq 'Valid')     { Check "Helper binary signature" "WARN" ("Valid but signer='{0}' (expected 'PHYSICSWALLAH LIMITED')" -f $hcn) }
-        elseif ($hsg.Status -eq 'NotSigned') { Check "Helper binary signature" "WARN" "NOT SIGNED - not an official PhysicsWallah build (stage/test builds are unsigned)" }
-        else   { Check "Helper binary signature" "WARN" ("{0} | {1}" -f $hsg.Status,$hsubj) }
-    } catch { Check "Helper binary signature" "INFO" $_.Exception.Message }
+        $xml = [xml](Get-AppLockerPolicy -Effective -Xml -ErrorAction Stop)
+        foreach ($rc in @($xml.AppLockerPolicy.RuleCollection)) {
+            $n = @($rc.ChildNodes).Count
+            if ($rc.EnforcementMode -in @('Enabled', 'AuditOnly')) { $Dev.AppLocker += ('{0}: {1} ({2} rules)' -f $rc.Type, $rc.EnforcementMode, $n) }
+        }
+        $Dev.AppLockerSvc = (Get-Service AppIDSvc -ErrorAction SilentlyContinue).Status
+    } catch {}
+    # Antivirus
+    try { $Dev.AvProducts = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object { $_.displayName } | Select-Object -Unique) } catch {}
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        $Dev.Defender = 'running={0} realtime={1} mode={2}' -f $mp.AMServiceEnabled, $mp.RealTimeProtectionEnabled, $mp.AMRunningMode
+    } catch {}
+    try {
+        $pref = Get-MpPreference -ErrorAction Stop
+        $Dev.DefenderExclusions = @(@($pref.ExclusionPath) + @($pref.ExclusionProcess) | Where-Object { $_ -and $_ -match $script:OurRx })
+        $ids = @($pref.AttackSurfaceReductionRules_Ids); $acts = @($pref.AttackSurfaceReductionRules_Actions)
+        $Dev.AsrBlock = 0; for ($i = 0; $i -lt $ids.Count; $i++) { if ($acts[$i] -eq 1) { $Dev.AsrBlock++ } }
+    } catch {}
+    try {
+        foreach ($th in @(Get-MpThreatDetection -ErrorAction Stop | Where-Object { (@($_.Resources) -join ' ') -match $script:OurRx })) {
+            $res = (@($th.Resources) | Where-Object { $_ -match $script:OurRx } | Select-Object -First 2) -join ', '
+            $name = ''; try { $name = (Get-MpThreat -ThreatID $th.ThreatID -ErrorAction Stop).ThreatName } catch {}
+            Add-Item -Env (Get-EnvOf $res) -Stage 'allowed' -Sev 3 -Source 'Microsoft Defender' -Text ('Defender detected ' + $name + ' in ' + $res + ' (action ' + $th.ThreatStatusID + ')') -Time $th.InitialDetectionTime -Class 'av-block'
+        }
+    } catch {}
+    # Firewall rules that block our programs.
+    try {
+        $Dev.FirewallBlocks = @()
+        foreach ($af in @(Get-NetFirewallApplicationFilter -ErrorAction Stop | Where-Object { $_.Program -match $script:OurRx })) {
+            $rule = $af | Get-NetFirewallRule -ErrorAction SilentlyContinue
+            if ($rule -and $rule.Enabled -eq 'True' -and $rule.Action -eq 'Block') { $Dev.FirewallBlocks += ('{0} ({1}) blocks {2}' -f $rule.DisplayName, $rule.Direction, $af.Program) }
+        }
+        $Dev.FirewallOutbound = @(Get-NetFirewallProfile -ErrorAction Stop | ForEach-Object { '{0}={1}' -f $_.Name, $_.DefaultOutboundAction }) -join ', '
+    } catch {}
 }
 
-# -- (4) 1.3.1 self-repair events in the agent logs ----------------------------
-if (-not (Test-Path -LiteralPath $DebugLogDir)) {
-    Check "1.3.1 agent events" "INFO" "$DebugLogDir missing - nothing to read"
-} else {
-    $w131 = Get-AgentEvents 'WindowService'
-    $h131 = Get-AgentEvents 'HelperService'
-
-    # Device key rejected (401) -> tracking paused by the service
-    $authPause = $w131 | Where-Object { $_.category -eq 'state.apply' -and "$($_.message)" -match '401 -> tracking paused' } | Select-Object -Last 1
-    $rekeyOk   = @($w131 | Where-Object { $_.category -eq 'token.replace' -or ($_.category -eq 'state.rekey' -and $_.level -eq 'INFO') })
-    $rekeyFail = @($w131 | Where-Object { $_.category -eq 'state.rekey' -and $_.level -ne 'INFO' })
-    $lastOkUtc = if ($rekeyOk.Count -gt 0) { Get-EventTimeUtc $rekeyOk[-1] } else { [datetime]::MinValue }
-    if ($authPause) {
-        $reason = "$($authPause.data.reason)"
-        $recovered = ($lastOkUtc -gt (Get-EventTimeUtc $authPause)) -or -not $Findings.Paused
-        $what = switch ($reason) {
-            'unassigned'    { 'the device is not assigned to anyone in the admin panel; the agent keeps polling and resumes by itself once IT assigns it' }
-            'invalid-token' { "the device key was rejected (reassigned or revoked); the agent replaces it by itself, next attempt in $($authPause.data.nextKeyAttemptInMin) min" }
-            'missing-auth'  { 'the agent sent no device key at all (see Token provisioning in section 7)' }
-            default         { "the backend rejected the device key; next replacement attempt in $($authPause.data.nextKeyAttemptInMin) min" }
+#==============================================================================
+# 6. LIVE TESTS: can Windows load the files, network, backend's view
+#==============================================================================
+foreach ($e in $script:Installed) {
+    $EF = $e.F
+    Step ($e.Name + ': test-load the PiFocus files') {
+        $EF.Probe = @()
+        $script:ProbeTime = Get-Date
+        if (-not $script:Native) { return }
+        foreach ($f in @($EF.Files | Where-Object { $_.Machine -eq 'x64' -or $_.Machine -eq '' })) {
+            if ($f.Name -match '^(?i)(WindowService|HelperService)\.exe$') { $rc = [PFDiag]::ProbeExe($f.Path); $kind = 'start' }
+            elseif ($f.Name -match '(?i)\.dll$') { $rc = [PFDiag]::ProbeDll($f.Path); $kind = 'load' }
+            else { continue }
+            $EF.Probe += @{ File = $f.Path; Name = $f.Name; Kind = $kind; Code = $rc }
+            if ($rc -ne 0) {
+                $stage = if ($f.Name -match '(?i)^WindowService\.exe$') { 'allowed' } elseif ($f.Name -match '(?i)^HelperService\.exe$') { 'allowed' } else { 'allowed' }
+                $cls = Get-Class @($rc) ''
+                if ($rc -eq 2 -or $rc -eq 126) { $cls = 'dll-missing' }
+                Add-Item -Env $e.Name -Stage $stage -Sev 3 -Source 'load test (now)' -Text ('Windows refuses to {0} {1}: {2}' -f $kind, $f.Path, (Get-CodeText $rc)) -Time (Get-Date) -Codes @($rc) -Class $cls -Key ($e.Name + '|probe|' + $f.Path)
+            }
         }
-        if ($recovered) {
-            Check "Device key rejected (401)" "INFO" ("last @ {0}, reason={1} -- HISTORICAL, tracking is on again" -f $authPause.ts,$reason)
+    }
+}
+
+# Network: the hosts the installed agents use.
+$script:Net = @{}
+function Get-WinHttpProxy {
+    $o = (& netsh.exe winhttp show proxy 2>$null) -join "`n"
+    if ($o -match '(?im)Proxy Server\(s\)\s*:\s*(\S+)') { return $matches[1] }
+    return 'direct'
+}
+Step 'Network: proxy settings' {
+    $Dev.WinHttpProxy = Get-WinHttpProxy
+    if ($Dev.ConsoleSid) {
+        try {
+            $is = Get-ItemProperty ('Registry::HKEY_USERS\' + $Dev.ConsoleSid + '\Software\Microsoft\Windows\CurrentVersion\Internet Settings') -ErrorAction Stop
+            $Dev.UserProxy = if ($is.ProxyEnable -eq 1) { [string]$is.ProxyServer } else { 'off' }
+            if ($is.AutoConfigURL) { $Dev.UserProxy += ' (PAC ' + $is.AutoConfigURL + ')' }
+        } catch {}
+    }
+}
+foreach ($h in @($script:Installed | ForEach-Object { $_.ApiHost; $_.WsHost } | Select-Object -Unique)) {
+    Step ('Network: ' + $h) {
+        $n = @{ Host = $h }
+        try {
+            $r = @(Resolve-DnsName -Name $h -Type A -QuickTimeout -ErrorAction Stop | Where-Object { $_.IPAddress })
+            $n.Dns = ($r | ForEach-Object { $_.IPAddress }) -join ', '
+            $n.DnsOk = $r.Count -gt 0
+        } catch { $n.DnsOk = $false; $n.DnsError = $_.Exception.Message }
+        if (-not $n.DnsOk) {   # Resolve-DnsName may not load (Constrained Language); nslookup always runs
+            try {
+                $ns = @(& nslookup.exe $h 2>&1 | ForEach-Object { [string]$_ })
+                $at = -1; for ($i = 0; $i -lt $ns.Count; $i++) { if ($ns[$i] -match '^Name:') { $at = $i; break } }
+                if ($at -ge 0) {
+                    $ips = @($ns[$at..($ns.Count - 1)] | ForEach-Object { [regex]::Matches($_, '\b\d{1,3}(\.\d{1,3}){3}\b') | ForEach-Object { $_.Value } })
+                    if ($ips.Count -gt 0) { $n.DnsOk = $true; $n.Dns = $ips -join ', '; $n.DnsError = $null }
+                } elseif ($n.DnsError -match '(?i)module|not recognized|could not be loaded|language mode') {
+                    $err = @($ns | Where-Object { $_ -match '\*\*\*' } | Select-Object -First 1)
+                    $n.DnsError = 'nslookup: ' + $(if ($err.Count -gt 0) { $err[0].Trim() } else { ($ns -join ' ').Trim() })
+                }
+            } catch {}
+        }
+        if ($script:Native) {
+            $t = [PFDiag]::Tls($h, 443, 8000)
+            $n.TlsOk = ($t[0] -eq '1'); $n.ConnectMs = $t[1]; $n.Protocol = $t[2]; $n.CertSubject = $t[3]; $n.CertIssuer = $t[4]
+            $n.CertUntil = $t[5]; $n.Chain = $t[6]; $n.TlsError = $t[7]; $n.Ip = $t[8]
         } else {
-            $Findings.AuthPausedReason = $reason
-            $Findings.AuthPausedDetail = $what
-            Check "Device key rejected (401)" "FAIL" ("@ {0}, reason={1} -> tracking PAUSED by the agent: {2}" -f $authPause.ts,$reason,$what)
+            try { $n.TlsOk = (Test-NetConnection -ComputerName $h -Port 443 -WarningAction SilentlyContinue).TcpTestSucceeded } catch {}
         }
-    } else {
-        Check "Device key rejected (401)" "PASS" "no '401 -> tracking paused' in recent WindowService logs"
-    }
-    if ($rekeyOk.Count -gt 0) {
-        Check "Rejected key replaced (token.replace / state.rekey)" "INFO" ("{0} time(s); last @ {1}" -f $rekeyOk.Count,$rekeyOk[-1].ts)
-    }
-    if ($rekeyFail.Count -gt 0) {
-        $rf = $rekeyFail[-1]
-        $st = if ((Get-EventTimeUtc $rf) -gt $lastOkUtc) { "WARN" } else { "INFO" }
-        Check "Key replacement failed (state.rekey)" $st ("{0} time(s); last @ {1}: reason={2} error={3}" -f $rekeyFail.Count,$rf.ts,$rf.data.reason,$rf.data.error)
-    }
-    $reload = @($h131 | Where-Object { $_.category -eq 'token.reload' })
-    if ($reload.Count -gt 0) { Check "Helper picked up the new key (token.reload)" "INFO" ("{0} time(s); last @ {1}" -f $reload.Count,$reload[-1].ts) }
-
-    # Ingest backoff on server errors (rows are kept and re-sent)
-    $bo = @($h131 | Where-Object { $_.category -eq 'activities.backoff' })
-    if ($bo.Count -gt 0) {
-        $lb = $bo[-1]
-        $ageMin = ((Get-Date).ToUniversalTime() - (Get-EventTimeUtc $lb)).TotalMinutes
-        if ($ageMin -le 60) {
-            $Findings.IngestBackoffRecent = $true
-            Check "Ingest backoff (activities.backoff)" "WARN" ("{0} in recent logs; last @ {1}: HTTP {2}, retry in {3}s, streak {4} -- rows are kept and re-sent once the server recovers" -f $bo.Count,$lb.ts,$lb.data.httpStatus,$lb.data.retryInSec,$lb.data.failStreak)
+        $px = $Dev.WinHttpProxy
+        $url = if ($h -match 'pi-os-backend') { 'https://' + $h + '/ws/?EIO=4&transport=polling' } else { 'https://' + $h + $script:ApiPrefix + '/agent/state' }
+        $n.Url = $url
+        if ($script:Native) {
+            $r = [PFDiag]::Http($url, $null, $px, 15000)
+            $n.Status = [int]$r[0]; $n.StatusText = $r[1]; $n.Body = Get-ServerMessage $r[2]; $n.Ms = $r[3]; $n.Date = $r[4]
+            if ($n.Status -eq 0 -and $Dev.UserProxy -and $Dev.UserProxy -ne 'off') {
+                $r2 = [PFDiag]::Http($url, $null, 'system', 15000)
+                $n.ViaUserProxy = '{0} {1}' -f $r2[0], $r2[1]
+            }
         } else {
-            Check "Ingest backoff (activities.backoff)" "INFO" ("{0} in recent logs; last @ {1} (HTTP {2}) -- HISTORICAL" -f $bo.Count,$lb.ts,$lb.data.httpStatus)
+            $t0 = Get-Date
+            try { $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop; $n.Status = [int]$resp.StatusCode; $n.Date = $resp.Headers['Date'] }
+            catch { if ($_.Exception.Response) { $n.Status = [int]$_.Exception.Response.StatusCode; $n.Date = $_.Exception.Response.Headers['Date'] } else { $n.Status = 0; $n.StatusText = $_.Exception.Message } }
+            $n.Ms = [int]((Get-Date) - $t0).TotalMilliseconds
         }
-    } else {
-        Check "Ingest backoff (activities.backoff)" "PASS" "none in recent HelperService logs"
-    }
-
-    # Stall watchdog: standby is ignored, a real stall restarts the service
-    $susp  = @($w131 | Where-Object { $_.category -eq 'watchdog.suspend' })
-    $stall = @($w131 | Where-Object { $_.category -eq 'watchdog.stall' })
-    if ($susp.Count -gt 0) { Check "Standby ignored by the stall watchdog" "PASS" ("{0} sleep/standby wake(s) without a restart; last @ {1}" -f $susp.Count,$susp[-1].ts) }
-    if ($stall.Count -gt 0) { Check "Main-loop stall restarts (watchdog.stall)" "WARN" ("{0} in recent logs; last @ {1} -- the service restarted itself; collect $DebugLogDir if this repeats" -f $stall.Count,$stall[-1].ts) }
-    else { Check "Main-loop stall restarts (watchdog.stall)" "PASS" "none in recent WindowService logs" }
-
-    # Push socket started with the registry token
-    $sockReg = @($w131 | Where-Object { $_.category -eq 'websocket.token_registry' })
-    if ($sockReg.Count -gt 0) { Check "Push socket token from the registry" "INFO" ("{0} time(s); last @ {1} (service restarted on its own; it did not wait for the helper)" -f $sockReg.Count,$sockReg[-1].ts) }
-}
-
-#============================================================================ 8
-Section "8. ROOT-CAUSE VERDICT"
-$verdict = New-Object System.Collections.Generic.List[string]
-$luc = if ($Findings.LastUploadCode) { [int]$Findings.LastUploadCode } else { 0 }
-
-# TOP PRIORITY: if we're on a TEMP Windows profile, nothing below matters -
-# every per-user finding is a false negative. Send IT to fix the profile first.
-if ($Findings.TempProfile) {
-    $verdict.Add("TEMPORARY WINDOWS PROFILE - this session is on an empty temp profile, so EVERY per-user 'FAIL' above (Electron app, token, autolaunch, app.log, HKCU) is a false negative. The user's real profile is not loaded, so we cannot tell what state her actual install is in. FIX: sign her out + reboot. If Windows still loads a temp profile, check Event Viewer -> User Profile Service, and look for a '<SID>.bak' entry under HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList that needs to be renamed back. Re-run this script after she is on her real profile.")
-}
-# NEXT PRIORITY: zombie service registration - service is registered but its
-# ImagePath points to a deleted binary. Common after Electron app uninstall
-# without 'sc delete'. Would have caught Pradip's case immediately.
-elseif ($Findings.StaleImagePath) {
-    $verdict.Add("ZOMBIE SERVICE REGISTRATION - $ServiceName is registered but its ImagePath points to a binary that no longer exists (section 2 flagged 'Service binary on disk: FAIL', or SCM Event 7000 returned Win32 error 2). This is what happens when the Electron app is uninstalled without also running 'sc delete $ServiceName'. FIX: 'sc.exe stop $ServiceName; sc.exe delete $ServiceName' as admin, then push the current Intune package OR reinstall the current Electron app. The install script will create a fresh service pointing at the correct binary.")
-}
-elseif (-not $svc) {
-    if ($Findings.UacCancelled -or $Findings.ElectronInstallFailed) {
-        $verdict.Add("UAC ELEVATION DECLINED: the user clicked 'No'/'Cancel' on the PiFocus app's UAC prompt, so the Windows service was never created (section 7d shows 'User did not grant permission'). Until the service is installed, nothing is captured -> 0 hrs. FIX: open the PiFocus desktop app and click 'Yes' on the UAC prompt. If the user keeps closing it, they need to accept it once - the app cannot install the service without admin elevation.")
-    } elseif (-not $Findings.AgentExe -and -not $Findings.ElectronInstalled) {
-        $verdict.Add("NOT INSTALLED AT ALL: neither the Intune path (C:\Program Files\PiFocus\Agent) nor the Electron app bundle (%LOCALAPPDATA%\Programs\pi-focus-business-app) is present. The PiFocus agent has never been deployed on this device.")
-    } else {
-        $verdict.Add("INSTALL INCOMPLETE: binaries are on disk but the Windows service is not registered. 'sc create' was never run successfully. Re-run install.ps1 (Intune) or relaunch the PiFocus app and accept the UAC prompt (Electron).")
+        # an HTTP answer proves the name resolved, whatever the DNS tools said
+        if (-not $n.DnsOk -and $n.Status -gt 0) { $n.DnsOk = $true; $n.Dns = 'resolved (the HTTP call reached it)'; $n.DnsError = $null }
+        if ($n.Date) { try { $n.SkewMin = Round1 ((Get-Date).ToUniversalTime() - ([datetime]$n.Date).ToUniversalTime()).TotalMinutes } catch {} }
+        $script:Net[$h] = $n
     }
 }
-elseif (-not $Findings.SvcRunning) {
-    if ($Findings.WerCrtMismatch -or $Findings.RedistTooOld) {
-        $verdict.Add("VC++ RUNTIME MISMATCH -> Error 1067 / ACCESS_VIOLATION inside MSVCP140 or VCRUNTIME140. The device has CRT DLLs (System32) older than the toolset that built our binary (14.30+). Section 2c shows the fault module and version; section 1 shows the installed redist version. FIX (immediate, fastest): install https://aka.ms/vs/17/release/vc_redist.x64.exe and 'sc start $ServiceName'. FIX (permanent): the latest install.ps1 bundles msvcp140.dll + vcruntime140.dll next to WindowService.exe so the device's redist version stops mattering - redeploy that build.")
-    } elseif ($Findings.IfeoHijack) {
-        $verdict.Add("SERVICE CANNOT START: Image File Execution Options key on WindowService.exe has a Debugger/GlobalFlag set (section 2b). Remove it: 'reg delete HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\WindowService.exe /f'.")
-    } elseif ($Findings.ArchMismatch) {
-        $verdict.Add("SERVICE CANNOT START -> 0xC000007B INVALID_IMAGE_FORMAT. Binary architecture does not match the OS (32-bit binary on x64 OS, or corrupt PE). Reinstall with the correct package.")
-    } elseif ($Findings.DefenderQuarantine) {
-        $verdict.Add("SERVICE CANNOT START: Windows Defender has flagged/quarantined a PiFocus binary (section 2b). Restore from quarantine and add a Defender exclusion for C:\\Program Files\\PiFocus\\Agent\\ and C:\\ProgramData\\PiFocus\\.")
-    } elseif ($Findings.AclBlock) {
-        $verdict.Add("SERVICE CANNOT START: NTFS ACL on WindowService.exe does not grant SYSTEM read+execute (section 2b). Re-install or run 'icacls' to restore default permissions.")
-    } elseif ($Findings.CrtMissing -and $Findings.CrtMissing.Count -gt 0) {
-        $verdict.Add("SERVICE CANNOT START -> Error 1067. Missing VC++ runtime DLL(s): " + ($Findings.CrtMissing -join ", ") + ". The process dies at load (0xC0000135). FIX: install 'Microsoft Visual C++ 2015-2022 Redistributable (x64)', or bundle msvcp140.dll + vcruntime140.dll next to WindowService.exe (you ship only vcruntime140_1.dll today).")
-    } elseif ($Findings.DllLoadCrash) {
-        $verdict.Add("SERVICE CANNOT START -> Error 1067. Application Error 0xC0000135 (a required DLL is missing). Most likely the VC++ runtime (msvcp140.dll / vcruntime140.dll). Same fix as the CRT case above.")
-    } elseif ($Findings.DllEntryPointMissing) {
-        $verdict.Add("SERVICE CANNOT START -> Error 1067 via 0xC0000139 ENTRYPOINT_NOT_FOUND. A DLL is present but the wrong VERSION (an imported function is gone). Most likely a CRT or sentry DLL mismatch.")
-    } elseif ($Findings.SxsFail) {
-        $verdict.Add("SERVICE CANNOT START -> 0xC0150002 SxS activation failure. A side-by-side manifest dependency is missing or wrong. Reinstall the VC++ redistributable.")
-    } elseif ($Findings.MissingServiceFlag) {
-        $verdict.Add("SERVICE CANNOT START -> Error 1083. ImagePath does not pass '--service' so the binary runs in console mode and never calls StartServiceCtrlDispatcher. Recreate the service with the correct binPath.")
-    } elseif ($Findings.DepFail) {
-        $verdict.Add("SERVICE CANNOT START -> Error 1068. A dependency service is not running (section 2b lists which).")
-    } elseif ($Findings.ExitCode1067 -or $Findings.CrashFatal -or $Findings.InCodeCrash -or $Findings.RestartLoop) {
-        $verdict.Add("SERVICE IS CRASH-LOOPING (Error 1067 from a native crash, NOT a DLL load issue). Section 7 shows the crash.fatal line (faulting module + phase). For this codebase the prime suspect is the sentry/crashpad init path (phase=init-crash-reporter). Pull C:\\ProgramData\\ProgramMonitor\\debugLogs\\*-WindowService.json for the exact stack.")
-    } else {
-        $verdict.Add("SERVICE NOT RUNNING - cause not obvious from automated checks. Review the SCM events in section 2, the decoded ExitCode in section 2b, and the WindowService log in section 7.")
-    }
-}
-elseif (-not $Findings.HelperInUserSession) {
-    $verdict.Add("HELPERSERVICE NOT IN THE USER SESSION: WindowService is up but the helper that actually captures windows/activity is not running in the logged-in user's session (CreateProcessAsUser failure, wrong/locked session, or AV blocking the helper). No activity is captured -> 0 hrs. Check 'helper.launch' entries in the WindowService log.")
-}
-elseif (-not $Findings.TokenPresent) {
-    if ($Findings.AgentExe -and $Findings.IntuneEnrolled -and -not $Findings.ElectronAppInstalled) {
-        # Company / Intune device: NO desktop-app login by design. The token is
-        # provisioned by WindowService via machine-key, so token-missing here is
-        # a provisioning failure, NOT "install the app".
-        $idLine = if ($resolvedId) { " Agent identity for machine-key = $resolvedId [source: $resolvedSrc]." } else { "" }
-        if ($Findings.TokenWriteNoSession) {
-            $verdict.Add("TOKEN FETCHED BUT NOT PERSISTED (Intune company device): the machine-key call worked, but WindowService could not write/DPAPI-seal the token because there was no active console user session at the time (token.registry_write / token.sid errors in section 7).$idLine FIX: this self-heals once a user logs in -- WindowService re-checks every ~5 min and writes the token into the logged-in user's hive. If it persists, confirm a user actually logs into this device.")
-        } elseif ($Findings.EntDmidMissing -or $Findings.IdentityIsMachineGuid) {
-            $verdict.Add("TOKEN NOT PROVISIONED (Intune company device): BIOS serial is a placeholder and no Intune EntDMID was resolved, so the agent falls back to MachineGuid -- which the backend (which maps by EntDMID) cannot match -> GET /user-devices/<id>/machine-key never yields a token -> no auth -> 0 hrs.$idLine FIX: this device's Intune enrolment is not exposing EntDMID under HKLM\SOFTWARE\Microsoft\Enrollments\<id>\DMClient\MS DM Server (re-check enrolment), OR map this device by MachineGuid on the backend.")
-        } elseif ($Findings.MkJsonFail) {
-            $verdict.Add("TOKEN NOT PROVISIONED (Intune company device): the agent resolved its identity (EntDMID) and called machine-key, but the backend returned a NON-JSON response (device not found / not mapped, or a server error) -> no token -> 0 hrs.$idLine This is a BACKEND / device-mapping issue, NOT a client bug. FIX: backend confirm this EntDMID is registered/mapped in user-devices and that /machine-key returns valid JSON for it. Escalate with the identity above + this device's computer name.")
-        } elseif ($Findings.MkHttpFail) {
-            $verdict.Add("TOKEN NOT PROVISIONED (Intune company device): the machine-key HTTP call itself failed (network / proxy / TLS), so the token was never fetched.$idLine FIX: check this device's connectivity to $BackendHost (section 6 - WinHTTP proxy/VPN/DNS).")
+
+# Backend's own answer for this device (the device key, decrypted only in memory).
+foreach ($e in $script:Installed) {
+    $EF = $e.F
+    Step ($e.Name + ': device key and the backend''s answer') {
+        $EF.Key = $null
+        $keys = @($EF.UserKeys | Where-Object { $_.Name -eq 'DeviceApiKey' })
+        if ($Dev.ConsoleSid) { $EF.Key = @($keys | Where-Object { $_.Sid -eq $Dev.ConsoleSid }) | Select-Object -First 1 }
+        $EF.KeyUsers = @($keys | ForEach-Object { Split-Path $_.Profile -Leaf })
+        $EF.KeyFor = @($EF.UserKeys | Where-Object { $_.Name -eq 'DeviceApiKeyFor' -and $_.Sid -eq $Dev.ConsoleSid }) | Select-Object -First 1
+        if (-not $EF.Key -or -not $script:Native) { return }
+        $plain = $null; $how = ''
+        if ($EF.Key.Raw -is [byte[]]) { $plain = [PFDiag]::Unprotect([byte[]]$EF.Key.Raw, $script:TokenEntropy, [ref]$how) }
+        elseif ($EF.Key.Raw) { $plain = [string]$EF.Key.Raw; $how = 'stored as plain text' }
+        $EF.KeyHow = $how
+        if (-not $plain) { $EF.KeyReadable = $false; return }
+        $EF.KeyReadable = $true
+        $EF.KeyLooksValid = ($plain -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$')
+        $url = 'https://' + $e.ApiHost + $script:ApiPrefix + '/agent/state'
+        $r = [PFDiag]::Http($url, $plain, $Dev.WinHttpProxy, 15000)
+        $plain = $null
+        $EF.Backend = @{ Status = [int]$r[0]; Text = $r[1]; Message = ''; Device = ''; Raw = $null }
+        if ([int]$r[0] -eq 200) {
+            $j = ConvertFrom-JsonText $r[2]
+            $dd = $null; if ($j -and $j.data) { $dd = $j.data }
+            if ($dd -and $dd.device) {
+                $parts = @()
+                $devKeys = if ($dd.device -is [System.Collections.IDictionary]) { @($dd.device.Keys) } else { @($dd.device.PSObject.Properties | ForEach-Object { $_.Name }) }
+                foreach ($k in $devKeys) { $v = $dd.device.$k; if ($v -is [System.Collections.IDictionary] -or $v -is [pscustomobject]) { $v = Get-DataText $v }; $parts += ($k + '=' + (Short ([string]$v) 80)) }
+                $EF.Backend.Device = $parts -join '; '
+                $EF.Backend.Raw = $dd.device
+            }
         } else {
-            $verdict.Add("TOKEN NOT PROVISIONED (Intune company device): no device token yet. This is a company device with no desktop app (correct) -- login is NOT the fix; the token must come from the WindowService machine-key call.$idLine See the 'Token provisioning' block in section 7 and the WindowService log; escalate with the resolved identity above.")
+            $EF.Backend.Message = Get-ServerMessage $r[2]
+            if ([int]$r[0] -eq 0) { $EF.Backend.Message = $r[1] }
         }
-    } elseif ($Findings.AsarLoadFail) {
-        $verdict.Add("DEVICE TOKEN MISSING + APP UI BROKEN: HKCU\$HkcuHelper\DeviceApiKey is absent AND the Electron app cannot load app.asar (ERR_FAILED in section 7d). The user can't complete login because the UI never renders. Almost always Defender/AV quarantine of the asar or a corrupted install. FIX: add a Defender exclusion for %LOCALAPPDATA%\Programs\pi-focus-business-app\ and reinstall the PiFocus app.")
-    } elseif (-not $Findings.ElectronAppInstalled) {
-        $verdict.Add("DEVICE TOKEN MISSING + APP NOT INSTALLED: the PiFocus desktop app .exe is not present on this user profile. The user has no way to sign in -> no token -> no upload auth. FIX: install the PiFocus desktop app.")
-    } elseif (-not $Findings.ElectronAppRunning) {
-        $verdict.Add("DEVICE TOKEN MISSING + APP NOT RUNNING: the token registry value is absent and the PiFocus app is not currently running. FIX: open the PiFocus app, complete sign-in, and verify auto-launch (section 1b).")
-    } else {
-        $verdict.Add("DEVICE TOKEN MISSING: HKCU\$HkcuHelper\DeviceApiKey is not set even though the app is running. The user has not finished login. FIX: have the user click 'Sign in with Google' inside the PiFocus app.")
     }
 }
-elseif ($Findings.Paused) {
-    if ($Findings.AuthPausedReason -eq 'unassigned') {
-        $verdict.Add("DEVICE NOT ASSIGNED -> TRACKING PAUSED BY THE AGENT: /agent/state answered 401 'Device is no longer assigned', so the 1.3.1 service paused tracking (see '1.3.1 RELEASE VERIFICATION'). Nothing is wrong on the device. FIX: assign this device to its user in the admin panel. The agent keeps polling, gets a fresh key and turns tracking back on by itself (no reinstall, no reboot).")
-    } elseif ($Findings.AuthPausedReason) {
-        $verdict.Add("DEVICE KEY REJECTED -> TRACKING PAUSED BY THE AGENT: /agent/state answered 401 (reason=$($Findings.AuthPausedReason)): $($Findings.AuthPausedDetail). FIX: nothing on the device. If it is still paused after 2 hours, check this device's assignment in the admin panel and escalate to the backend with its serial.")
+
+#==============================================================================
+# 7. ANALYSIS: the data path, step by step
+#==============================================================================
+$script:Fix = @{
+    'policy-block'   = 'Windows App Control (WDAC / App Control for Business), Smart App Control or AppLocker refuses to run PiFocus files on this device. Deploy a PiFocus build whose files are signed by a publisher this policy trusts, or have IT allow the files in the policy (a publisher rule, or file-hash rules with the SHA256 values below).'
+    'policy-risk'    = 'Unsigned PiFocus files on a device that enforces App Control: nothing is blocked yet, but a policy change or a stricter rule will stop the agent. Deploy signed files, or have IT allow them (SHA256 values below).'
+    'av-block'       = 'Antivirus blocked or quarantined a PiFocus file. Restore it (or reinstall PiFocus) and add an antivirus exclusion for the PiFocus folders: the service folder, C:\ProgramData\PiFocus* and C:\ProgramData\ProgramMonitor*.'
+    'file-missing'   = 'A file PiFocus needs is missing. Reinstall PiFocus (company device: redeploy the Intune app; personal device: reinstall the desktop app).'
+    'dll-missing'    = 'A DLL that a PiFocus program needs is missing (listed below). Reinstall PiFocus so all files are put back.'
+    'access-denied'  = 'Windows denies access to a PiFocus file or folder. Reinstall PiFocus; the installer resets the permissions (SYSTEM and Administrators full control, Users read and execute).'
+    'bad-image'      = 'A PiFocus file is damaged, for the wrong Windows type, or does not match the files around it. Reinstall PiFocus.'
+    'crash'          = 'The PiFocus program crashes (crash details below: module, exception code, offset, version). Send this report to the PiFocus team. Reinstalling helps only if the files are damaged.'
+    'crt-skew'       = 'The program crashes inside the Microsoft C++ runtime: the runtime DLLs next to it and in System32 do not match. Install the latest Microsoft Visual C++ 2015-2022 Redistributable (x64), or redeploy a PiFocus build that ships msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll together.'
+    'start-timeout'  = 'Windows gave up waiting for the service to start. Look at what the service log says at that time (below); restart the PC and check again. Report it to the PiFocus team if it repeats.'
+    'disabled'       = 'The service start type is Disabled, so Windows never starts it. Set it to Automatic and start it: sc.exe config <svc> start= auto, then sc.exe start <svc>; or reinstall.'
+    'logon-failed'   = 'Windows cannot log the service on. It must run as LocalSystem: reinstall PiFocus.'
+    'not-registered' = 'The PiFocus files are on disk but the Windows service is not registered. Reinstall (company device: redeploy the Intune app; personal device: open the PiFocus app and accept the administrator prompt).'
+    'zombie'         = 'The service is registered but points at a program file that no longer exists (an install that was removed). Remove the registration (sc.exe delete <svc>) and reinstall PiFocus.'
+    'stopped'        = 'The service is stopped and nothing shows it was blocked or crashed. Start it: sc.exe start <svc>. If it stops again, the reason will be in this report on the next run.'
+    'unstable'       = 'The service keeps restarting (reasons below). Send this report to the PiFocus team.'
+    'hung'           = 'The service runs but does not answer. Restart it: sc.exe stop <svc>, then sc.exe start <svc>. If it repeats, send this report to the PiFocus team.'
+    'no-user'        = 'Nobody is signed in to Windows, so there is nothing to capture. Not a fault: run this again while the user is signed in.'
+    'helper'         = 'The helper that captures activity is not running in the signed-in user''s session (reasons below). The service starts it within a minute of sign-in; if it does not, sign out and in again, or restart the service.'
+    'helper-silent'  = 'The helper runs but has not written its log for a long time: it may be stuck. Restart the service (sc.exe stop <svc>, then sc.exe start <svc>).'
+    'key-missing'    = 'There is no device key for the signed-in user, so the agent cannot send data. Company device: the service fetches the key itself from the backend for the device''s assigned user; check the device is assigned in the PiFocus admin panel. Personal device: sign in to the PiFocus desktop app.'
+    'key-unreadable' = 'The device key exists but cannot be decrypted for the signed-in user (it belongs to another user, or the user''s Windows keys changed). Company device: the service replaces it within minutes. Personal device: sign out and in again in the PiFocus desktop app.'
+    'http-401'       = 'The backend rejects this device''s key (message below). If it says the device is not assigned: assign it in the PiFocus admin panel; the agent then gets a key and resumes by itself. Otherwise the agent replaces the key itself; if it persists, check the device''s assignment.'
+    'http-403'       = 'The backend refuses this device (message below). Check the device and user in the PiFocus admin panel.'
+    'http-404'       = 'The backend does not know this device (message below). Check that the device is registered and assigned in the PiFocus admin panel with this serial number.'
+    'http-429'       = 'The backend rate-limits this device. Nothing to fix on the device; it retries later.'
+    'http-5xx'       = 'The backend returns server errors. Nothing to fix on the device; the agent keeps the data and sends it later. Report it to the backend team with the times below.'
+    'http-4xx'       = 'The backend refuses the data (message below). Report it to the PiFocus team with this report.'
+    'paused'         = 'Tracking is paused for this device. An admin pause is resumed in the PiFocus admin panel; a self-pause on a personal device in the PiFocus app (the backend also resumes it at 06:00 the next day).'
+    'capture'        = 'The helper runs but no activity has been written recently while the user is active. Restart the service (sc.exe stop <svc>, then sc.exe start <svc>) and send this report to the PiFocus team.'
+    'dns'            = 'This device cannot resolve the backend''s name. Check the DNS / VPN settings of this network.'
+    'connect'        = 'This device cannot open a connection to the backend (firewall, VPN or network). Allow outbound HTTPS (port 443) to the hosts below.'
+    'tls'            = 'The secure connection to the backend fails (certificate or TLS inspection). If a proxy or security product inspects HTTPS, exclude the PiFocus hosts below from inspection, or make its root certificate trusted for the computer account.'
+    'proxy'          = 'The network needs a proxy, but the Windows service uses the machine proxy (WinHTTP), which is not set. Set it: netsh winhttp import proxy source=ie (or netsh winhttp set proxy <proxy:port>).'
+    'clock'          = 'The device clock is wrong, which breaks secure connections and times. Turn on automatic time (Settings > Time & language).'
+    'uploads'        = 'Uploads are not being accepted (reasons below).'
+    'pipe-down'      = 'The helper could not reach the service''s named pipe: the service was stopped or restarting at that moment (an update, a restart, or a crash: see the timeline at the same time). Nothing to fix if it cleared up.'
+    'key-stale'      = 'The key stored for this user is rejected by the backend, but the running agent still sends data with the key it loaded earlier. Nothing is lost yet; the agent loads the stored key at its next restart or sign-in. Agent 1.4.3 and later then ask for a new key by themselves when it is refused; older agents retry for up to two hours. If the device was given to another person, check its assignment in the PiFocus admin panel.'
+    'partial-update' = 'The helper files in the data folder are a different build than the files next to the running service (an update that did not finish). Reinstall PiFocus, or restart the PC so the service copies its helper again.'
+    'other'          = 'See the evidence below.'
+}
+function Get-FixText { param([string]$Class, $E)
+    $t = $script:Fix[$Class]
+    if (-not $t) { $t = $script:Fix['other'] }
+    if ($E) { $t = $t -replace '<svc>', $E.Service }
+    return $t
+}
+function Get-EnvItems { param($E, [string[]]$Stages, [int]$MinSev = 2, $After)
+    return @($script:Items | Where-Object {
+        ($_.Env -eq $E.Name -or $_.Env -eq '*') -and ($Stages -contains $_.Stage) -and $_.Sev -ge $MinSev -and (-not $After -or ($_.Last -and $_.Last -ge $After)) } |
+        Sort-Object @{ Expression = { $_.Sev }; Descending = $true }, @{ Expression = { $_.Last }; Descending = $true })
+}
+function New-Stage { param([int]$N, [string]$Title)
+    return @{ N = $N; Title = $Title; Status = 'OK'; Summary = ''; Class = ''; Why = @(); LastGood = $null; Items = @() }
+}
+function Set-Stage { param($S, [string]$Status, [string]$Summary, [string]$Class = '', $Items = @(), [string[]]$Why = @())
+    $S.Status = $Status; $S.Summary = $Summary; $S.Class = $Class; $S.Items = @($Items | Where-Object { $_ }); $S.Why = @($Why | Where-Object { $_ })
+}
+
+foreach ($e in $script:Installed) {
+    $EF = $e.F
+    $st = @()
+    $wsLast = $EF.Log['WindowService'].Last
+    $hsLast = $EF.Log['HelperService'].Last
+    $okIngest = @($EF.Ingest | Where-Object { $_.Status -ge 200 -and $_.Status -lt 300 } | Sort-Object { $_.Time })
+    $EF.LastIngestOk = if ($okIngest.Count -gt 0) { $okIngest[-1].Time } else { $null }
+    $userOn = [bool]$Dev.ConsoleUser
+    $probeFail = @($EF.Probe | Where-Object { $_.Code -ne 0 })
+
+    # 1. installed
+    $s = New-Stage 1 'PiFocus installed'
+    $s.LastGood = $wsLast
+    $wsv = if ($EF.WsFile) { $EF.WsFile.Version } else { '?' }
+    $hsv = if ($EF.HsFile) { $EF.HsFile.Version } else { '?' }
+    $missing = @($EF.Files | Where-Object { $_.Missing.Count -gt 0 } | ForEach-Object { $_.Name + ' needs ' + ($_.Missing -join ', ') })
+    $instItems = @(Get-EnvItems $e @('install') 3 $script:T0.AddDays(-2))
+    if (-not $EF.HasSvc) {
+        Set-Stage $s 'FAIL' ('PiFocus files are here but the Windows service ' + $e.Service + ' is not registered') 'not-registered' $instItems
+    } elseif (-not $EF.SvcExeExists) {
+        Set-Stage $s 'FAIL' ('the service points at ' + $EF.SvcExe + ', which does not exist') 'zombie' $instItems
+    } elseif (-not $EF.HsFile) {
+        Set-Stage $s 'FAIL' ('HelperService.exe is missing from ' + $e.DataDir) 'file-missing' $instItems
+    } elseif ($missing.Count -gt 0) {
+        Set-Stage $s 'FAIL' ('DLLs are missing: ' + ($missing -join '; ')) 'dll-missing' $instItems
     } else {
-        $verdict.Add("TRACKING IS PAUSED: $HklmRoot\TrackingEnabled=0 and/or the $PauseEvent event is signaled. No data is collected while paused. The pause comes from the server: an admin pause (admin panel; never resumes by itself) or, on a personal device, a self-pause that the server resumes at 06:00 org time the next day. FIX: resume from the admin panel (company device) or from the PiFocus app (personal device).")
+        $warn = @(); $cls = 'bad-image'
+        if ($wsv -ne $hsv) { $warn += ('WindowService ' + $wsv + ' but HelperService ' + $hsv); $cls = 'partial-update' }
+        if (@($EF.Skew).Count -gt 0) { $warn += ('helper files differ from the running service''s build: ' + ($EF.Skew -join '; ')); $cls = 'partial-update' }
+        $bad = @($EF.ManifestCheck | Where-Object { -not $_.Match })
+        if ($bad.Count -gt 0) { $warn += ('files differ from the build manifest next to them (damaged or replaced): ' + (($bad | ForEach-Object { $_.File + ' vs ' + $_.Manifest }) -join '; ')) }
+        if (-not $EF.HasServiceFlag) { $warn += ('the service command line has no --service: ' + $EF.ImagePath) }
+        $note = if (@($EF.Unused).Count -gt 0) { '; also an unused copy the service does not run: ' + ($EF.Unused -join ', ') } else { '' }
+        if ($warn.Count -gt 0) { Set-Stage $s 'WARN' (($warn -join '; ') + $note) $cls $instItems }
+        else { Set-Stage $s 'OK' ('WindowService ' + $wsv + ', HelperService ' + $hsv + $(if ($script:Native) { ', every DLL they import is present' } else { ' (DLL imports not read: no Windows API access)' }) + $note) }
     }
-}
-elseif (-not $Findings.BackendReachable) {
-    $verdict.Add("BACKEND UNREACHABLE RIGHT NOW: this device cannot reach https://$BackendHost (DNS/firewall/proxy). Note the service uses WinHTTP, whose proxy is separate from the browser - see section 6. Data is collected locally but cannot upload -> 0 hrs.")
-}
-elseif ($Findings.AuthRejected) {
-    $authMsg = "AUTH REJECTED: the last activities upload returned HTTP $($Findings.LastUploadCode) (device key invalid or revoked)."
-    if ($Findings.SvcBelow131) {
-        $authMsg += " This service is older than 1.3.1, which never replaces a rejected key. FIX: redeploy 1.3.1 (Intune package or desktop app)."
-    } elseif ($Findings.AgentExe -and $Findings.IntuneEnrolled -and -not $Findings.ElectronAppInstalled) {
-        $authMsg += " A company device has no app login: the 1.3.1 service replaces a rejected key by itself (token.replace in the WindowService log, token.reload in the HelperService log; attempts back off from 5 to 120 min). FIX: if it persists, check this device's assignment in the admin panel, then escalate to the backend with its serial."
+    $st += $s
+
+    # 2. allowed to run
+    $s = New-Stage 2 'Windows allows the PiFocus files to run'
+    $s.LastGood = $wsLast
+    $blockItems = @(Get-EnvItems $e @('allowed') 3 | Where-Object { $_.Class -in @('policy-block', 'av-block', 'access-denied', 'bad-image', 'dll-missing', 'file-missing') })
+    $recentBlocks = @($blockItems | Where-Object { $_.Last -ge $script:T0.AddHours(-24) })
+    $unsigned = @($EF.Files | Where-Object { $_.Sig -ne 'Valid' -and $_.Name -match '(?i)\.(exe|dll)$' -and $_.Name -notmatch '^(?i)(msvcp|vcruntime|ucrtbase|concrt)' })
+    if ($probeFail.Count -gt 0) {
+        $cls = (@($probeFail | ForEach-Object { Get-Class @($_.Code) '' } | Where-Object { $_ }) + @('other'))[0]
+        Set-Stage $s 'FAIL' ('Windows refuses to ' + $probeFail[0].Kind + ' ' + $probeFail[0].Name + ': ' + (Get-CodeText $probeFail[0].Code)) $cls $blockItems
+    } elseif ($recentBlocks.Count -gt 0) {
+        Set-Stage $s 'FAIL' ('blocked in the last 24 hours: ' + (Short $recentBlocks[0].Text 200)) $recentBlocks[0].Class $blockItems
+    } elseif ($blockItems.Count -gt 0) {
+        Set-Stage $s 'WARN' ('was blocked before (last ' + (Fmt-Time $blockItems[0].Last) + '), loads now') $blockItems[0].Class $blockItems
+    } elseif ($unsigned.Count -gt 0 -and ($Dev.CiEnforcing.Count -gt 0 -or $Dev.SacOn -or ($Dev.AppLocker | Where-Object { $_ -match 'Enabled' }))) {
+        Set-Stage $s 'WARN' ('unsigned files (' + (($unsigned | ForEach-Object { $_.Name } | Select-Object -Unique) -join ', ') + ') on a device that enforces App Control; not blocked so far') 'policy-risk'
     } else {
-        $authMsg += " The 1.3.1 agent replaces a rejected key by itself. FIX: if it persists, check this device's assignment in the admin panel and have the user sign in again in the PiFocus app."
+        $how = if ($script:Native) { 'test-load OK for ' + @($EF.Probe).Count + ' files' } else { 'not test-loaded (no Windows API access)' }
+        Set-Stage $s 'OK' ($how + '; no App Control, AppLocker or antivirus blocks in the event logs')
     }
-    $verdict.Add($authMsg)
-}
-elseif ($Findings.BackendError) {
-    $beMsg = "BACKEND ERROR: the last activities upload returned HTTP $($Findings.LastUploadCode) (5xx). Local capture + auth look fine - escalate to the backend team with this device's serial and the timestamp."
-    if (-not $Findings.SvcBelow131) { $beMsg += " The 1.3.1 helper backs off (2 to 30 min) and keeps the rows, so nothing is lost; they upload once the server recovers." }
-    $verdict.Add($beMsg)
-}
-elseif ($luc -ge 200 -and $luc -lt 300) {
-    if ($Findings.InactiveOnly) {
-        # Uploads succeed, but this device logged almost only Idle/None today.
-        # That is a LOCAL cause, NOT a backend/mapping issue -- attribute it.
-        if ($Findings.LockReportedLocked) {
-            $verdict.Add("UPLOADING FINE, BUT SHOWS INACTIVE -> STUCK LOCK STATE. Uploads return HTTP $luc, yet this device captured almost no real activity today (see '1.0.8 RELEASE VERIFICATION' daily_reports line: real-app seconds ~0, idle/None dominant) AND the live pipe reports lock state = LOCKED. If the user is actually working, this IS the stuck-Inactive bug. FIX: on 1.0.8 the lock.reconcile self-heal clears it within ~1 min; if it persists on 1.0.8, collect $DebugLogDir\*-WindowService.json and grep 'lock.reconcile'. If the service is < 1.0.8, redeploy 1.0.8 / 1.1.8.")
-        } elseif ($Findings.SvcVersionOld -or $Findings.LockFixMissing) {
-            $verdict.Add("UPLOADING FINE, BUT SHOWS INACTIVE -> OLD BUILD MISSING THE LOCK FIX. Uploads return HTTP $luc, but real-app capture is ~0 (idle/None dominant) and this WindowService is < 1.0.8 (no 'lock.reconcile' marker). Pre-1.0.8 builds can latch Inactive after a lock/unlock or fast-user-switch and never recover -> the user shows Inactive while working. FIX: redeploy 1.0.8 (Intune) / 1.1.8 (Electron).")
+    $st += $s
+
+    # 3. service running
+    $s = New-Stage 3 'Windows service running'
+    $s.LastGood = $wsLast
+    $svcItems = @(Get-EnvItems $e @('service') 2 $script:T0.AddDays(-3))
+    $starts24 = @($EF.Log['WindowService'].Starts | Where-Object { $_.Time -ge $script:T0.AddHours(-24) }).Count
+    if ($EF.State -ne 'Running') {
+        $why = @()
+        if ($EF.ExitCode -and $EF.ExitCode -ne 1077) { $why += ('last exit code: ' + (Get-CodeText $EF.ExitCode)) }
+        if ($EF.ExitCode -eq 1066 -and $EF.SpecificExit) { $why += ('service-specific exit code: ' + $EF.SpecificExit) }
+        $cls = (@($svcItems | Where-Object { $_.Class } | ForEach-Object { $_.Class }) + @((Get-Class @($EF.ExitCode) '')) + @('stopped') | Where-Object { $_ })[0]
+        if ($EF.StartValue -eq 4) { $cls = 'disabled' }
+        Set-Stage $s 'FAIL' ('the service is ' + $EF.State + ' (start type ' + $EF.StartMode + ')') $cls $svcItems $why
+    } elseif ($EF.StartValue -eq 4) {
+        Set-Stage $s 'WARN' 'running, but its start type is Disabled: it will not start after a restart' 'disabled'
+    } elseif ($starts24 -ge 4) {
+        $cls = (@($svcItems | Where-Object { $_.Class -in @('crash', 'crt-skew') } | ForEach-Object { $_.Class }) + @('unstable'))[0]
+        Set-Stage $s 'WARN' ('running, but it started ' + $starts24 + ' times in the last 24 hours') $cls $svcItems
+    } else {
+        $up = if ($EF.SvcStarted) { 'since ' + (Fmt-Time $EF.SvcStarted) } else { '' }
+        Set-Stage $s 'OK' ('running ' + $up + ' (pid ' + $EF.SvcPid + ')')
+    }
+    $st += $s
+
+    # 4. service working (answers, control plane)
+    $s = New-Stage 4 'Service working (answers, talks to the backend)'
+    $s.LastGood = $wsLast
+    $ctlItems = @(Get-EnvItems $e @('control') 3 $script:T0.AddHours(-24))
+    $lastState = @($EF.StateCalls | Sort-Object { $_.Time } | Select-Object -Last 1)
+    if ($EF.State -ne 'Running') {
+        Set-Stage $s 'SKIP' 'service not running'
+    } elseif ($script:Native -and -not $EF.PipeOk) {
+        Set-Stage $s 'FAIL' ('the service does not answer on its named pipe: ' + $EF.PipeError) 'hung' $ctlItems
+    } elseif ($ctlItems.Count -gt 0 -and ($ctlItems | Where-Object { $_.Last -ge $script:T0.AddHours(-1) })) {
+        Set-Stage $s 'WARN' ('errors in the last hour: ' + (Short $ctlItems[0].Text 160)) $ctlItems[0].Class $ctlItems
+    } else {
+        $ans = if ($EF.PipeOk) { 'answers on its pipe' } else { 'pipe not checked' }
+        $bs = if ($lastState.Count -gt 0) { '; last backend state check ' + (Fmt-Age $lastState[0].Time) + ' (HTTP ' + $lastState[0].Status + ')' } else { '' }
+        Set-Stage $s 'OK' ($ans + $bs)
+    }
+    $st += $s
+
+    # 5. helper in the user's session
+    $s = New-Stage 5 'Helper running for the signed-in user'
+    $s.LastGood = $hsLast
+    $helpers = @($Dev.Procs | Where-Object { $_.Name -eq 'HelperService.exe' -and $_.Env -eq $e.Name })
+    $mine = @($helpers | Where-Object { $_.Session -eq $Dev.ConsoleSession })
+    $hItems = @(Get-EnvItems $e @('helper') 2 $script:T0.AddDays(-2))
+    if (-not $userOn) {
+        Set-Stage $s 'SKIP' 'nobody is signed in to Windows right now' 'no-user'
+    } elseif ($EF.State -ne 'Running') {
+        Set-Stage $s 'SKIP' 'service not running'
+    } elseif ($mine.Count -eq 0) {
+        $other = if ($helpers.Count -gt 0) { ' (it runs in session ' + (($helpers | ForEach-Object { $_.Session }) -join ', ') + ', the console is session ' + $Dev.ConsoleSession + ')' } else { '' }
+        $cls = (@($hItems | Where-Object { $_.Class } | ForEach-Object { $_.Class }) + @('helper'))[0]
+        Set-Stage $s 'FAIL' ('HelperService.exe is not running in ' + $Dev.ConsoleUser + '''s session' + $other) $cls $hItems
+    } elseif ($hsLast -and ($script:T0 - $hsLast).TotalMinutes -gt 30 -and $Dev.ConsoleLock -ne 'locked') {
+        Set-Stage $s 'WARN' ('the helper runs (pid ' + $mine[0].Pid + ') but its log is ' + (Fmt-Age $hsLast)) 'helper-silent' $hItems
+    } elseif ($mine.Count -gt 1) {
+        Set-Stage $s 'WARN' ($mine.Count.ToString() + ' helpers in the same session') 'helper' $hItems
+    } else {
+        Set-Stage $s 'OK' ('pid ' + $mine[0].Pid + ' in session ' + $mine[0].Session + ' (' + $Dev.ConsoleUser + '), log ' + (Fmt-Age $hsLast))
+    }
+    $st += $s
+
+    # 6. device key
+    $s = New-Stage 6 'Device key accepted by the backend'
+    $kItems = @(Get-EnvItems $e @('key') 2 $script:T0.AddDays(-2))
+    $ok200 = @($EF.StateCalls | Where-Object { $_.Status -eq 200 } | Sort-Object { $_.Time } | Select-Object -Last 1)
+    $s.LastGood = if ($ok200.Count -gt 0 -and (-not $EF.LastIngestOk -or $ok200[0].Time -gt $EF.LastIngestOk)) { $ok200[0].Time } else { $EF.LastIngestOk }
+    $last401 = @(@($EF.StateCalls) + @($EF.Ingest) | Where-Object { $_.Status -eq 401 } | Sort-Object { $_.Time } | Select-Object -Last 1)
+    if (-not $userOn) {
+        Set-Stage $s 'SKIP' 'nobody is signed in (the key lives in the signed-in user''s registry)' 'no-user'
+    } elseif (-not $EF.Key) {
+        $others = if ($EF.KeyUsers.Count -gt 0) { ' (keys exist for: ' + ($EF.KeyUsers -join ', ') + ')' } else { '' }
+        Set-Stage $s 'FAIL' ('no device key in ' + $Dev.ConsoleUser + '''s registry (HKU\...\' + $e.Hkcu + '\Helper\DeviceApiKey)' + $others) 'key-missing' $kItems
+    } elseif ($EF.Backend -and $EF.Backend.Status -eq 200) {
+        Set-Stage $s 'OK' ('the backend accepts the key right now (GET /agent/state 200)')
+    } elseif ($EF.Backend -and $EF.Backend.Status -ge 400) {
+        $cls = 'http-' + $EF.Backend.Status; if ($EF.Backend.Status -ge 500) { $cls = 'http-5xx' }
+        if (-not $script:Fix.ContainsKey($cls)) { $cls = 'http-4xx' }
+        $live = 'live check now: GET /agent/state with the key stored for ' + $Dev.ConsoleUser + ' -> HTTP ' + $EF.Backend.Status + $(if ($EF.Backend.Message) { ' ' + $EF.Backend.Message } else { '' })
+        # Calls the agent made with its own key (every agent call except machine-key needs it).
+        $authOk = @($EF.LastOkByPath.Keys | Where-Object { $_ -notmatch 'machine-key' } | ForEach-Object { $EF.LastOkByPath[$_] } | Sort-Object | Select-Object -Last 1)
+        if ($EF.Backend.Status -in @(401, 403, 404) -and $authOk.Count -gt 0 -and ($script:T0 - $authOk[0]).TotalMinutes -le 60) {
+            Set-Stage $s 'WARN' ('the stored key is rejected right now (HTTP ' + $EF.Backend.Status + '), but the running agent''s own calls still succeed (last ' + (Fmt-Age $authOk[0]) + '): it uses a key it loaded earlier') 'key-stale' $kItems @($live, ('agent calls with its in-memory key: last accepted ' + (Fmt-Time $authOk[0])), ('stored key: ' + $EF.Key.Kind + ' value, ' + $EF.Key.Length + ' bytes' + $(if ($EF.Key.Kind -eq 'text') { ' (plain text: written by the desktop app and not yet taken over by the helper, which encrypts it when it reads it)' } else { '' })))
         } else {
-            $verdict.Add("UPLOADING FINE, BUT SHOWS INACTIVE (LOCAL, not backend). Uploads return HTTP $luc and the service/helper/token look healthy, yet this device logged almost only Idle/None today (real-app seconds ~0). TWO possibilities: (1) the user was genuinely away from the keyboard, or (2) capture is stuck Inactive. Disambiguate on THIS device: is the live lock state LOCKED (section 7f)? were there any 'lock.reconcile' self-heals? is the helper truly in the user's session (section 3)? If the user WAS working, collect $DebugLogDir\*-WindowService.json + *-HelperService.json and escalate with those (do NOT file this as a backend/mapping issue).")
+            Set-Stage $s 'FAIL' ('the backend answers HTTP ' + $EF.Backend.Status + ' for this device''s key right now: ' + $EF.Backend.Message) $cls $kItems @($live)
         }
+    } elseif ($script:Native -and $EF.KeyReadable -eq $false) {
+        if ($Dev.IsSystem -or $Dev.RunAsSid -eq $Dev.ConsoleSid) {
+            Set-Stage $s 'FAIL' ('the key cannot be decrypted for ' + $Dev.ConsoleUser + ': ' + $EF.KeyHow) 'key-unreadable' $kItems
+        } elseif ($last401.Count -gt 0 -and (-not $s.LastGood -or $last401[0].Time -gt $s.LastGood)) {
+            Set-Stage $s 'FAIL' ('the backend rejected the key at ' + (Fmt-Time $last401[0].Time) + ' (from the agent log)') 'http-401' $kItems
+        } else {
+            Set-Stage $s 'OK' ('key present (' + $EF.Key.Kind + ', ' + $EF.Key.Length + ' bytes; this account cannot decrypt ' + $Dev.ConsoleUser + '''s key, so it was judged from the agent log); last accepted ' + (Fmt-Age $s.LastGood))
+        }
+    } elseif ($last401.Count -gt 0 -and (-not $s.LastGood -or $last401[0].Time -gt $s.LastGood)) {
+        Set-Stage $s 'FAIL' ('the backend rejected the key at ' + (Fmt-Time $last401[0].Time) + ' (from the agent log)') 'http-401' $kItems
     } else {
-        $msg = "DATA IS REACHING THE BACKEND (last activities upload HTTP $luc) WITH real activity captured locally. If the dashboard still shows 0 hrs for this user, it is NOT a capture/upload failure on this device - escalate to backend/reporting with the device serial, the active user ($ConsoleUser), and the last-upload timestamp (likely a user/device mapping or time-window issue)."
-        if ($Findings.TransportFail) { $msg += "  (Heads-up: intermittent upload failures were also seen historically - see the intermittent-issues list below - but current uploads succeed.)" }
-        $verdict.Add($msg)
+        Set-Stage $s 'OK' ('key present; last accepted ' + (Fmt-Age $s.LastGood))
+    }
+    $st += $s
+
+    # 7. tracking on
+    $s = New-Stage 7 'Tracking turned on'
+    $tItems = @(Get-EnvItems $e @('tracking') 2 $script:T0.AddDays(-2))
+    $regOff = ($EF.Hklm.ContainsKey('TrackingEnabled') -and [int]$EF.Hklm['TrackingEnabled'] -eq 0)
+    $backendOff = $false
+    if ($EF.Backend -and $EF.Backend.Raw) { $v = $EF.Backend.Raw.isTrackingEnabled; if ($null -ne $v -and -not [bool]$v) { $backendOff = $true } }
+    $paused = ($EF.PipeOk -and $EF.PipeEnabled -eq $false) -or ($EF.PauseEvent -eq 1) -or (-not $EF.PipeOk -and $regOff) -or $backendOff
+    if ($paused) {
+        $why = @()
+        if ($EF.PipeChangedAt) { $why += ('paused since ' + (Fmt-Time $EF.PipeChangedAt.ToLocalTime())) ; $s.LastGood = $EF.PipeChangedAt.ToLocalTime() }
+        if ($backendOff) { $why += ('the backend says tracking is OFF for this device: ' + $EF.Backend.Device) }
+        $agentPause = @($script:Changes | Where-Object { $_.Env -eq $e.Name -and $_.Kind -eq 'agent' -and $_.Text -match '(?i)pause|tracking|401' } | Sort-Object { $_.Time } | Select-Object -Last 3)
+        foreach ($c in $agentPause) { $why += ((Fmt-Time $c.Time) + ' ' + $c.Text) }
+        Set-Stage $s 'FAIL' 'tracking is PAUSED: nothing is captured' 'paused' $tItems $why
+    } else {
+        $src = if ($EF.PipeOk) { 'service says tracking is on' } elseif ($regOff) { 'registry says off' } else { 'registry says on' }
+        $mode = if ($EF.Backend -and $EF.Backend.Raw -and $EF.Backend.Raw.mode) { '; mode ' + $EF.Backend.Raw.mode } else { '' }
+        Set-Stage $s 'OK' ($src + $mode)
+    }
+    $st += $s
+
+    # 8. activity captured
+    $s = New-Stage 8 'Activity captured on this device'
+    $s.LastGood = $EF.LastReportWrite
+    $cItems = @(Get-EnvItems $e @('capture') 3 $script:T0.AddHours(-24))
+    $active = $userOn -and $Dev.ConsoleLock -ne 'locked' -and ($null -eq $Dev.IdleMin -or $Dev.IdleMin -lt 10)
+    if (-not $userOn) { Set-Stage $s 'SKIP' 'nobody is signed in' 'no-user' }
+    elseif ($paused) { Set-Stage $s 'SKIP' 'tracking is paused' }
+    elseif (-not $EF.LastReportWrite) { Set-Stage $s $(if ($active) { 'FAIL' } else { 'WARN' }) ('no daily report written in the last ' + $Days + ' days (' + $e.MonDir + '\daily_reports)') 'capture' $cItems }
+    elseif ($active -and ($script:T0 - $EF.LastReportWrite).TotalMinutes -gt 30) { Set-Stage $s 'FAIL' ('the user is active but the daily report was last written ' + (Fmt-Age $EF.LastReportWrite)) 'capture' $cItems }
+    elseif ($EF.Today -and $EF.Today.RealApps -lt 120 -and $EF.Today.NoneApp -gt 1800 -and $active) {
+        Set-Stage $s 'WARN' ('today almost only idle/locked time was captured (apps {0} s, idle {1} s) although the user is active now' -f $EF.Today.RealApps, $EF.Today.NoneApp) 'capture' $cItems
+    } else {
+        $td = if ($EF.Today) { '; today: apps {0:N0} min, idle/locked {1:N0} min' -f ($EF.Today.RealApps / 60), ($EF.Today.NoneApp / 60) } else { '' }
+        Set-Stage $s 'OK' ('daily report written ' + (Fmt-Age $EF.LastReportWrite) + $td)
+    }
+    $st += $s
+
+    # 9. network
+    $s = New-Stage 9 'Network path to the backend'
+    $n = $script:Net[$e.ApiHost]
+    $wsn = $script:Net[$e.WsHost]
+    $s.LastGood = $EF.LastIngestOk
+    $nItems = @(Get-EnvItems $e @('upload', 'control', 'key') 2 $script:T0.AddDays(-1) | Where-Object { $_.Class -in @('dns', 'connect', 'tls', 'proxy') })
+    if (-not $n) { Set-Stage $s 'SKIP' 'not tested' }
+    elseif (-not $n.DnsOk) { Set-Stage $s 'FAIL' ('cannot resolve ' + $e.ApiHost + ': ' + $n.DnsError) 'dns' $nItems }
+    elseif ($script:Native -and -not $n.TlsOk) {
+        $cls = Get-Class @(Find-Codes $n.TlsError) $n.TlsError; if (-not $cls) { $cls = 'connect' }
+        Set-Stage $s 'FAIL' ('cannot connect securely to ' + $e.ApiHost + ':443: ' + $n.TlsError) $cls $nItems
+    } elseif ($n.Status -eq 0) {
+        $cls = Get-Class @(Find-Codes $n.StatusText) $n.StatusText; if (-not $cls) { $cls = 'connect' }
+        $via = if ($n.ViaUserProxy) { '; through the user''s proxy: ' + $n.ViaUserProxy } else { '' }
+        if ($n.ViaUserProxy -and $n.ViaUserProxy -notmatch '^0 ') { $cls = 'proxy' }
+        Set-Stage $s 'FAIL' ('no HTTP answer from ' + $n.Url + ' (proxy: ' + $Dev.WinHttpProxy + '): ' + $n.StatusText + $via) $cls $nItems
+    } elseif ($null -ne $n.SkewMin -and (Abs1 $n.SkewMin) -ge 5) {
+        Set-Stage $s 'WARN' ('the device clock is off by ' + $n.SkewMin + ' min against the backend') 'clock'
+    } elseif ($wsn -and $script:Native -and -not $wsn.TlsOk) {
+        Set-Stage $s 'WARN' ('the API answers, but the push host ' + $e.WsHost + ' is unreachable (' + $wsn.TlsError + '): admin pause/resume arrives only by polling') 'connect'
+    } else {
+        Set-Stage $s 'OK' ('API answers (HTTP ' + $n.Status + ' in ' + $n.Ms + ' ms, proxy: ' + $Dev.WinHttpProxy + ')')
+    }
+    $st += $s
+
+    # 10. uploads accepted
+    $s = New-Stage 10 'Uploads accepted by the backend'
+    $s.LastGood = $EF.LastIngestOk
+    $uItems = @(Get-EnvItems $e @('upload') 2 $script:T0.AddDays(-2))
+    $tries = @($EF.Ingest | Sort-Object { $_.Time })
+    $failedSince = @($tries | Where-Object { -not $EF.LastIngestOk -or $_.Time -gt $EF.LastIngestOk })
+    if ($tries.Count -eq 0) {
+        $sev = if ($userOn -and -not $paused -and $EF.State -eq 'Running') { 'WARN' } else { 'SKIP' }
+        Set-Stage $s $sev ('no upload attempts in the agent log in the last ' + $Days + ' days') 'uploads' $uItems
+    } elseif ($failedSince.Count -ge 3) {
+        $l = $failedSince[-1]
+        $cls = if ($l.Status -eq 401) { 'http-401' } elseif ($l.Status -eq 403) { 'http-403' } elseif ($l.Status -eq 404) { 'http-404' } elseif ($l.Status -eq 429) { 'http-429' } elseif ($l.Status -ge 500) { 'http-5xx' } elseif ($l.Status -ge 400) { 'http-4xx' } elseif ($l.Code) { Get-Class @($l.Code) '' } else { 'connect' }
+        if (-not $cls) { $cls = 'connect' }
+        $what = if ($l.Status) { 'HTTP ' + $l.Status } else { 'no answer' + $(if ($l.Code) { ' (' + (Get-CodeText $l.Code) + ')' } else { '' }) }
+        Set-Stage $s 'FAIL' ($failedSince.Count.ToString() + ' upload attempts failed since the last accepted one (' + (Fmt-Time $EF.LastIngestOk) + '); latest: ' + $what) $cls $uItems
+    } else {
+        $n24 = @($okIngest | Where-Object { $_.Time -ge $script:T0.AddHours(-24) }).Count
+        Set-Stage $s 'OK' ('last upload accepted ' + (Fmt-Age $EF.LastIngestOk) + ' (' + $n24 + ' accepted in 24 h)')
+    }
+    $st += $s
+
+    $e.Stages = $st
+    $e.Root = @($st | Where-Object { $_.Status -eq 'FAIL' }) | Select-Object -First 1
+}
+
+# What changed just before a stage broke.
+function Get-Triggers { param($E, $LastGood, $FirstBad)
+    $a = $null; $b = $null
+    if ($LastGood) { $a = $LastGood.AddHours(-6); $b = $LastGood.AddMinutes(90) }
+    if ($FirstBad) { if (-not $a -or $FirstBad.AddHours(-6) -lt $a) { $a = $FirstBad.AddHours(-6) }; if (-not $b -or $FirstBad.AddMinutes(10) -gt $b) { $b = $FirstBad.AddMinutes(10) } }
+    if (-not $a) { return @() }
+    $ref = if ($FirstBad) { $FirstBad } else { $LastGood }
+    $kinds = @('install', 'policy', 'windows-update', 'boot', 'shutdown', 'logon', 'logoff', 'agent', 'intune', 'remediation', 'clock', 'version', 'network', 'service-state')
+    return @($script:Changes | Where-Object { ($_.Env -eq $E.Name -or $_.Env -eq '*') -and $_.Time -ge $a -and $_.Time -le $b -and $kinds -contains $_.Kind } |
+             Sort-Object @{ Expression = { (Abs1 ($_.Time - $ref).TotalMinutes) } } | Select-Object -First 8 | Sort-Object { $_.Time })
+}
+
+#==============================================================================
+# 8. REPORT
+#==============================================================================
+$script:Lines = @()
+Out-Head ('PiFocus DIAGNOSE  -  ' + $Dev.Computer + '  -  ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + ' (UTC' + $Dev.UtcOffset + ')')
+Out-KV 'Script' $script:ScriptVersion
+Out-KV 'Windows' $Dev.OS
+Out-KV 'Device' ('{0}; serial {1}{2}' -f $Dev.Model, $Dev.Serial, $(if ($Dev.SerialPlaceholder) { ' (PLACEHOLDER - not a real serial)' } else { '' }))
+Out-KV 'Signed-in user' $(if ($Dev.ConsoleUser) { '{0} (session {1}, screen {2}{3})' -f $Dev.ConsoleUser, $Dev.ConsoleSession, $Dev.ConsoleLock, $(if ($null -ne $Dev.IdleMin) { ', idle ' + $Dev.IdleMin + ' min' } else { '' }) } else { 'NOBODY is signed in at the console' })
+Out-KV 'Run as' ('{0}{1}{2}' -f $Dev.RunAs, $(if ($Dev.Elevated) { ' (administrator)' } else { ' (NOT administrator: some checks were limited)' }), $(if ($Dev.LangMode -ne 'FullLanguage') { '; PowerShell ' + $Dev.LangMode } else { '' }))
+Out-KV 'Management' ('Entra joined: {0}; domain joined: {1}; MDM: {2}' -f $Dev.AzureAdJoined, $Dev.DomainJoined, $(if ($Dev.MdmUrl) { 'yes (Intune)' } else { 'no' }))
+Out-KV 'PiFocus installs found' $(if ($script:Installed.Count -gt 0) { ($script:Installed | ForEach-Object { $_.Name + ' (' + $_.F.Topology + ')' }) -join '; ' } else { 'NONE' })
+
+#---------------------------------------------------------------- verdict
+Out-Head 'VERDICT'
+if ($script:Installed.Count -eq 0) {
+    Out-Rep '  PiFocus is NOT installed on this device: no service, no program files, no desktop app.' 'Red'
+    $lo = @($script:Envs | ForEach-Object { $_.F.Leftovers } | Where-Object { $_ })
+    if ($lo.Count -gt 0) { Out-Rep ('  Leftovers of an earlier install: ' + ($lo -join ', ')) 'Yellow' }
+    Out-Rep ('  FIX: install PiFocus (company device: assign the Intune app to this device or its user; personal device: install the PiFocus desktop app).') 'White'
+}
+$deviceNotes = @()
+if ($Dev.TempProfile)    { $deviceNotes += ('Windows loaded a TEMPORARY profile for ' + $Dev.ConsoleUser + ': per-user data (device key, app) is missing in this session. Sign out and restart; if it stays temporary, the profile needs repair.') }
+if ($Dev.CorruptProfile) { $deviceNotes += ('Windows marks the profile of ' + $Dev.ConsoleUser + ' as corrupted.') }
+if ($null -ne $Dev.FreeGB -and $Dev.FreeGB -lt 1) { $deviceNotes += ('Only ' + $Dev.FreeGB + ' GB free on ' + $env:SystemDrive + ': logs and activity files cannot be written.') }
+if ($Dev.PendingOurFiles.Count -gt 0) { $deviceNotes += ('A restart is pending that will replace or delete PiFocus files: ' + ($Dev.PendingOurFiles -join ', ')) }
+
+foreach ($e in $script:Installed) {
+    $EF = $e.F
+    $r = $e.Root
+    $ver = if ($EF.WsFile) { $EF.WsFile.Version } else { '?' }
+    Out-Rep ''
+    Out-Rep ('  [{0}]  {1}, {2}, version {3}' -f $e.Name.ToUpper(), $e.Service, $EF.Topology, $ver) 'Cyan'
+    if (-not $r) {
+        $warns = @($e.Stages | Where-Object { $_.Status -eq 'WARN' })
+        if ($warns.Count -eq 0) { Out-Rep ('  WORKING: every step of the data path is fine; last upload accepted ' + (Fmt-Age $EF.LastIngestOk) + '.') 'Green' }
+        else { Out-Rep ('  WORKING, with ' + $warns.Count + ' warning(s) below; last upload accepted ' + (Fmt-Age $EF.LastIngestOk) + '.') 'Yellow' }
+        if ($EF.LastIngestOk) { Out-Rep '  If the dashboard still shows no data for this user, the data is reaching the backend: the cause is on the backend side (device/user mapping or reporting), not on this device.' 'Gray' }
+    } else {
+        Out-Rep ('  BROKEN AT STEP {0}: {1}' -f $r.N, $r.Title) 'Red'
+        Out-Rep ('  PROBLEM : ' + $r.Summary) 'White'
+        $whyLines = @($r.Why)
+        foreach ($it in @($r.Items | Select-Object -First 6)) { $whyLines += (Format-ItemLine $it) }
+        if ($r.N -in @(2, 3) -and $EF.Probe) { foreach ($p in @($EF.Probe | Where-Object { $_.Code -ne 0 } | Select-Object -First 3)) { $whyLines = @('load test now: Windows refuses to ' + $p.Kind + ' ' + $p.File + ': ' + (Get-CodeText $p.Code)) + $whyLines } }
+        if ($r.Class -in @('policy-block', 'policy-risk')) {
+            $uns = @($EF.Files | Where-Object { $_.Sig -ne 'Valid' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+            if ($uns.Count -gt 0) { $whyLines += ('not signed: ' + ($uns -join ', ')) }
+            if ($Dev.CiEnforcing.Count -gt 0) { $whyLines += ('App Control policies enforced here: ' + (($Dev.CiEnforcing | ForEach-Object { $_.Name }) -join '; ')) }
+            if ($Dev.SacOn) { $whyLines += 'Smart App Control is ON' }
+            if ($Dev.AppLocker.Count -gt 0) { $whyLines += ('AppLocker: ' + ($Dev.AppLocker -join '; ')) }
+        }
+        if ($whyLines.Count -eq 0) { $whyLines += 'no error recorded anywhere for this step; the problem is the state shown above' }
+        $first = $true
+        foreach ($w in ($whyLines | Select-Object -Unique)) { Out-Rep ($(if ($first) { '  WHY     : ' } else { '            ' }) + $w) 'White'; $first = $false }
+        # since when
+        $firstBad = @($r.Items | Where-Object { $_.First -and (-not $r.LastGood -or $_.First -ge $r.LastGood.AddHours(-1)) } | Sort-Object { $_.First } | Select-Object -First 1)
+        $fb = if ($firstBad.Count -gt 0) { $firstBad[0].First } else { $null }
+        if ($r.N -eq 7 -and $EF.PipeChangedAt) { $fb = $EF.PipeChangedAt.ToLocalTime() }
+        $sinceTxt = @()
+        if ($r.LastGood) { $sinceTxt += ('last good ' + (Fmt-Time $r.LastGood) + ' (' + (Fmt-Age $r.LastGood) + ')') } else { $sinceTxt += ('no sign of this step working in the last ' + $Days + ' days') }
+        if ($fb) { $sinceTxt += ('first failure ' + (Fmt-Time $fb)) }
+        if ($EF.LastIngestOk -and $r.N -ne 10) { $sinceTxt += ('last data accepted by the backend ' + (Fmt-Time $EF.LastIngestOk)) }
+        Out-Rep ('  SINCE   : ' + ($sinceTxt -join '; ')) 'White'
+        $trig = @(Get-Triggers $e $r.LastGood $fb)
+        $first = $true
+        foreach ($c in $trig) { Out-Rep ($(if ($first) { '  CHANGED : ' } else { '            ' }) + (Fmt-Time $c.Time) + '  ' + $c.Text) 'Yellow'; $first = $false }
+        if ($trig.Count -eq 0) { Out-Rep '  CHANGED : nothing recorded on the device around that time (installs, policies, updates, restarts, sign-ins were checked)' 'Gray' }
+        # did an earlier version work here?
+        $byVer = @($EF.Ingest | Where-Object { $_.Status -ge 200 -and $_.Status -lt 300 -and $_.Version } | Group-Object { $_.Version } | ForEach-Object { @{ Version = $_.Name; Last = ($_.Group | Sort-Object { $_.Time } | Select-Object -Last 1).Time } } | Sort-Object { $_.Last })
+        $norm = { param($v) ([string]$v -replace '(\.0)+$', '') }
+        if ($byVer.Count -gt 0 -and $ver -ne '?' -and (& $norm $byVer[-1].Version) -ne (& $norm $ver)) {
+            Out-Rep ('  BEFORE  : version ' + $byVer[-1].Version + ' uploaded data on this device until ' + (Fmt-Time $byVer[-1].Last) + '; version ' + $ver + ' has no accepted upload here.') 'White'
+        }
+        Out-Rep ('  FIX     : ' + (Get-FixText $r.Class $e)) 'Green'
+        if ($r.Class -in @('policy-block', 'policy-risk', 'av-block')) {
+            Out-Rep '            Files (SHA256) for an allow rule or exclusion:' 'Green'
+            foreach ($f in @($EF.Files | Where-Object { $_.Name -notmatch '^(?i)(msvcp|vcruntime|ucrtbase|concrt)' } | Sort-Object { $_.Path })) { Out-Rep ('              {0}  {1}  {2}' -f $f.Sha256, $f.Path, $f.Sig) 'Green' }
+        }
     }
 }
-elseif ($Findings.TransportFail) {
-    $verdict.Add("INTERMITTENT NETWORK UPLOADS: the backend is reachable now, but the service's WinHTTP uploads have been failing at times (api.transport_fail). win32=12007 means DNS name-not-resolved - flaky DNS/VPN/proxy on this device. Data buffers locally and should catch up when the network is stable; if 0 hrs persists, investigate this device's DNS/VPN.")
-}
-else {
-    $verdict.Add("No single current smoking gun. Review every [FAIL]/[WARN] above and the intermittent-issues list below. Best next step: collect $DebugLogDir\ and $InstallLog from this device.")
+foreach ($n in $deviceNotes) { Out-Rep ''; Out-Rep ('  DEVICE  : ' + $n) 'Yellow' }
+
+#---------------------------------------------------------------- data path table
+foreach ($e in $script:Installed) {
+    Out-Head ('DATA PATH  [' + $e.Name + ']')
+    foreach ($s in $e.Stages) {
+        $col = switch ($s.Status) { 'OK' { 'Green' } 'WARN' { 'Yellow' } 'FAIL' { 'Red' } default { 'DarkGray' } }
+        Out-Rep ('  [{0,-4}] {1,2}. {2,-48} {3}' -f $s.Status, $s.N, $s.Title, $s.Summary) $col
+    }
 }
 
-foreach ($v in $verdict) { Line ""; Line (">>> " + $v) "White" }
+#---------------------------------------------------------------- everything else wrong
+Out-Head 'ALL PROBLEMS FOUND (each with its reason and fix)'
+$listed = @{}
+foreach ($e in $script:Installed) {
+    foreach ($s in @($e.Stages | Where-Object { $_.Status -in @('FAIL', 'WARN') -and $_ -ne $e.Root })) {
+        Out-Rep ('  [{0}] step {1} {2}: {3}' -f $e.Name, $s.N, $s.Status, $s.Summary) $(if ($s.Status -eq 'FAIL') { 'Red' } else { 'Yellow' })
+        foreach ($w in @($s.Why)) { Out-Rep ('      ' + $w) 'Gray' }
+        foreach ($it in @($s.Items | Select-Object -First 3)) { Out-Rep ('      ' + (Format-ItemLine $it)) 'Gray'; $listed[$it.Key] = $true }
+        Out-Rep ('      fix: ' + (Get-FixText $s.Class $e)) 'DarkGreen'
+    }
+    if ($e.Root) { foreach ($it in $e.Root.Items) { $listed[$it.Key] = $true } }
+}
+$recentAll = @($script:Items | Where-Object { -not $listed.ContainsKey($_.Key) -and $_.Sev -ge 2 -and $_.Last -and $_.Last -ge $script:T0.AddDays(-3) })
+$recent = @($recentAll | Where-Object { -not $_.Recovered } |
+            Sort-Object @{ Expression = { $_.Sev }; Descending = $true }, @{ Expression = { $_.Last }; Descending = $true } | Select-Object -First 40)
+$healed = @($recentAll | Where-Object { $_.Recovered } | Sort-Object @{ Expression = { $_.Count }; Descending = $true } | Select-Object -First 15)
+if ($recent.Count -gt 0) {
+    Out-Sub 'Other errors and warnings in the last 3 days, still open (grouped; codes decoded by Windows)'
+    foreach ($it in $recent) {
+        $col = if ($it.Sev -ge 3) { 'Yellow' } else { 'DarkYellow' }
+        Out-Rep ('  [{0}/{1}] {2}' -f $it.Env, $it.Stage, (Format-ItemLine $it)) $col
+        if ($it.Detail) { Out-Rep ('        data: ' + (Short $it.Detail 200)) 'DarkGray' }
+        if ($it.Class -and $script:Fix.ContainsKey($it.Class)) { Out-Rep ('        means: ' + $it.Class + ' - ' + (Short (Get-FixText $it.Class $null) 220)) 'DarkGray' }
+    }
+}
+if ($healed.Count -gt 0) {
+    Out-Sub 'Errors that cleared up by themselves (the same call or component worked again afterwards)'
+    foreach ($it in $healed) {
+        Out-Rep ('  [{0}/{1}] {2} - OK again {3}' -f $it.Env, $it.Stage, (Format-ItemLine $it), (Fmt-Time $it.Recovered)) 'DarkGray'
+    }
+}
+if ($recent.Count -eq 0 -and -not ($script:Installed | Where-Object { $_.Stages | Where-Object { $_.Status -in @('FAIL', 'WARN') } })) { Out-Rep '  none' 'Green' }
 
-# Install-script-generation warnings surface AFTER the primary verdict --
-# they can be a root cause on their own (stale Helper on disk breaks URL
-# categorization and per-instance UPN attribution even when everything
-# above looks fine), OR they can be secondary context for another verdict
-# (e.g. the primary said "backend unreachable now" but this line tells
-# you why prior uploads had no UPN stamp).
-if ($Findings.OldInstallScriptStillDeployed) {
-    Line ""
-    Line (">>> DEPLOYMENT LAG: this device is still running the pre-1.0.5 install script (no 'VERDICT env=' line in Install.log). The old script used plain Copy-Item with no lock/size verification, so a partial-install (fresh WindowService.exe + stale June-3 HelperService.exe) reports 'Installed Successfully' with no error. Ask IT to upload the new install.intunewin (version 1.0.5) to Intune. Every device that re-installs will then get PACKAGE INVENTORY logging, marker preflight, Copy-ItemVerified, and a VERDICT banner in Install.log.") "Yellow"
+#---------------------------------------------------------------- timeline
+Out-Head ('TIMELINE (last ' + $Days + ' days, device time; repeated entries are merged)')
+$tl = @($script:Changes | Where-Object { $_.Time -ge $script:Since -and $_.Kind -notin @('sleep', 'wake', 'service-state', 'network') })
+foreach ($e in $script:Installed) {
+    foreach ($s in $e.Stages) { if ($s.Status -eq 'FAIL') { foreach ($it in @($s.Items | Select-Object -First 3)) { if ($it.First) { $tl += @{ Time = $it.First; Env = $e.Name; Kind = 'problem'; Text = ('first: ' + (Short $it.Text 150) + $(if ($it.Count -gt 1) { ' (x' + $it.Count + ' until ' + (Fmt-Time $it.Last) + ')' } else { '' })) } } } } }
+    if ($e.F.LastIngestOk) { $tl += @{ Time = $e.F.LastIngestOk; Env = $e.Name; Kind = 'good'; Text = 'last upload accepted by the backend' } }
+    if ($e.F.LastReportWrite) { $tl += @{ Time = $e.F.LastReportWrite; Env = $e.Name; Kind = 'good'; Text = 'last daily report written' } }
 }
-if ($Findings.StaleBinaryOnDevice) {
-    Line ""
-    Line (">>> STALE BINARY DETECTED: the new install.ps1's post-install marker check on this device reported Helper_fresh=False (or Window_fresh=False). Something between Copy-ItemVerified success and the final marker check restored an old binary -- most likely AV / EDR / sync tool intercepting %ProgramData%\PiFocus\HelperService.exe. Check Defender, any file-sync agents, and any group-policy that restores files in that folder.") "Yellow"
+$tl = @($tl | Sort-Object { $_.Time })
+$merged = @()
+foreach ($x in $tl) {
+    $k = $x.Env + '|' + $x.Kind + '|' + (Get-Template $x.Text)
+    $prev = if ($merged.Count -gt 0) { $merged[-1] } else { $null }
+    if ($prev -and $prev.K -eq $k) { $prev.N++; $prev.Last = $x.Time; continue }
+    $merged += @{ K = $k; Time = $x.Time; Last = $x.Time; N = 1; Env = $x.Env; Kind = $x.Kind; Text = $x.Text }
+}
+$shown = @($merged | Select-Object -Last 160)
+if ($merged.Count -gt $shown.Count) { Out-Rep ('  (' + ($merged.Count - $shown.Count) + ' older entries not shown; all are in PiFocusDiag.zip)') 'DarkGray' }
+foreach ($x in $shown) {
+    $col = switch ($x.Kind) { 'problem' { 'Red' } 'good' { 'Green' } 'install' { 'Cyan' } 'policy' { 'Magenta' } 'intune' { 'Cyan' } 'agent' { 'Yellow' } default { 'Gray' } }
+    $rep = if ($x.N -gt 1) { ' (x{0} until {1})' -f $x.N, (Fmt-Time $x.Last) } else { '' }
+    Out-Rep ('  {0}  {1,-5} {2,-14} {3}{4}' -f (Fmt-Time $x.Time), $x.Env, $x.Kind, (Short $x.Text 170), $rep) $col
+}
+$sw = @($script:Changes | Where-Object { $_.Kind -in @('sleep', 'wake') }).Count
+if ($sw -gt 0) { Out-Rep ('  (' + $sw + ' sleep/wake entries are left out of this list)') 'DarkGray' }
+
+#---------------------------------------------------------------- details
+Out-Head 'DETAILS'
+Out-Sub 'Device'
+Out-KV 'Last Windows start' (Fmt-Time $Dev.LastBoot)
+Out-KV 'Time zone' ('{0} (UTC{1})' -f $Dev.TimeZone, $Dev.UtcOffset)
+Out-KV 'Free disk space' ('{0} GB on {1}' -f $Dev.FreeGB, $env:SystemDrive)
+Out-KV 'Pending restart' ('{0}{1}' -f $Dev.RebootPending, $(if ($Dev.PendingOurFiles.Count -gt 0) { '; PiFocus files waiting: ' + ($Dev.PendingOurFiles -join ', ') } else { '' }))
+Out-KV 'Identity' ('serial {0}; Intune EntDMID {1}; Intune device id {2}; MachineGuid {3}' -f $Dev.Serial, $(if ($Dev.EntDmid) { $Dev.EntDmid } else { '-' }), $(if ($Dev.IntuneDmId) { $Dev.IntuneDmId } else { '-' }), $Dev.MachineGuid)
+Out-KV 'Tenant' $Dev.TenantName
+Out-KV 'PowerShell' ('{0}, {1}, this script runs in session {2}' -f $Dev.PSVersion, $Dev.LangMode, $Dev.OwnSession)
+foreach ($s in $Dev.Sessions) { Out-KV ('Session ' + $s.Id) ('{0}\{1}  {2}  screen {3}{4}' -f $s.Domain, $s.User, $s.State, $s.Lock, $(if ($s.Id -eq $Dev.ConsoleSession) { '  <- console' } else { '' })) }
+foreach ($g in @($Dev.Procs | Group-Object { $_.Path }, { $_.Session })) {
+    $p = $g.Group[0]
+    $pids = ($g.Group | ForEach-Object { $_.Pid }) -join ', '
+    Out-KV ('Process ' + $p.Name) ('{0}pid {1}, session {2}, {3}, started {4}, {5}, env {6}' -f $(if ($g.Count -gt 1) { $g.Count.ToString() + ' processes, ' } else { '' }), $pids, $p.Session, $p.Owner, (Fmt-Time $p.Started), $p.Path, $(if ($p.Env) { $p.Env } else { '?' }))
 }
 
-# Always-relevant warning: wmic gone on Win11 24H2+ means the Electron app
-# cannot read the BIOS serial. Even when everything else is fine, this can
-# cause the backend to drop / misattribute this device's uploads.
-# Desktop app 1.3.1+ reads the serial without wmic (and takes it from the agent
-# over the pipe first), so the warning only applies to older apps.
-if ($Findings.WmicMissing -and -not ($appVer -and $appVer -ge [version]"1.3.1")) {
-    Line ""
-    Line (">>> ALSO: wmic.exe is missing on this Windows build (24H2+ removes it). PiFocus desktop apps before 1.3.1 use 'wmic bios get serialnumber' to identify this device - it fails silently and the device may upload without a serial, which the backend can drop. FIX: update the desktop app to 1.3.1, which reads the serial without wmic.") "Yellow"
-}
-if ($Findings.AsarLoadFail -and $Findings.TokenPresent) {
-    Line ""
-    Line (">>> ALSO: 'ERR_FAILED loading app.asar' seen in section 7d even though the token is present. The app UI breaks intermittently - users may report 'I can't open the app'. Add a Defender exclusion for %LOCALAPPDATA%\Programs\pi-focus-business-app\.") "Yellow"
-}
-if ($Findings.ElectronCrashes) {
-    Line ""
-    Line (">>> ALSO: Chromium crash dumps were found in the Electron app's Crashpad dir (section 1b). The desktop app itself has been crashing. Collect %APPDATA%\pi-focus-business-app\Crashpad\reports\ for the team.") "Yellow"
+Out-Sub 'Security'
+Out-KV 'Smart App Control' $Dev.SmartAppControl
+Out-KV 'App Control policies (enforced)' $(if ($Dev.CiPolicies.Count -gt 0) { ($Dev.CiPolicies | ForEach-Object { $_.Name + $(if ($_.Audit) { ' [audit]' } else { '' }) }) -join '; ' } else { 'none besides Windows'' own' })
+foreach ($p in @($Dev.PolicyHistory | Where-Object { $_.Name -notmatch '^(Microsoft Windows|Windows )' } | Sort-Object { $_.First })) { Out-KV ('  policy ' + $p.Name) ('{0} {1}; last refreshed {2}' -f $(if ($p.AtLogStart) { 'active at least since' } else { 'first active' }), (Fmt-Time $p.First), (Fmt-Time $p.Last)) }
+Out-KV 'AppLocker' $(if ($Dev.AppLocker.Count -gt 0) { ($Dev.AppLocker -join '; ') + ' (AppID service ' + $Dev.AppLockerSvc + ')' } else { 'not configured' })
+Out-KV 'Antivirus' (($Dev.AvProducts -join ', ') + $(if ($Dev.Defender) { '; Defender ' + $Dev.Defender } else { '' }))
+Out-KV 'Defender exclusions (PiFocus)' $(if ($Dev.DefenderExclusions.Count -gt 0) { $Dev.DefenderExclusions -join ', ' } else { 'none' })
+Out-KV 'ASR rules in block mode' $Dev.AsrBlock
+Out-KV 'Firewall' ('outbound default: {0}; rules blocking PiFocus: {1}' -f $Dev.FirewallOutbound, $(if ($Dev.FirewallBlocks.Count -gt 0) { $Dev.FirewallBlocks -join '; ' } else { 'none' }))
+
+Out-Sub 'Network'
+Out-KV 'Machine proxy (WinHTTP, used by the service)' $Dev.WinHttpProxy
+Out-KV 'User proxy (browser)' $Dev.UserProxy
+foreach ($n in $script:Net.Values) {
+    Out-KV $n.Host ('DNS {0}; TCP+TLS {1} {2} ms {3}; HTTP {4} {5} ({6} ms); clock skew {7} min' -f $(if ($n.DnsOk) { $n.Dns } else { 'FAILED ' + $n.DnsError }), $(if ($n.TlsOk) { 'ok' } else { 'FAILED' }), $n.ConnectMs, $n.Protocol, $n.Status, $n.Body, $n.Ms, $n.SkewMin)
+    if ($n.CertIssuer) { Out-KV '  certificate' ('{0}; issuer {1}; valid until {2}; chain: {3}' -f $n.CertSubject, $n.CertIssuer, $n.CertUntil, $n.Chain) }
+    if ($n.TlsError) { Out-KV '  error' $n.TlsError 'Yellow' }
+    if ($n.ViaUserProxy) { Out-KV '  through the user''s proxy' $n.ViaUserProxy }
 }
 
-# --- 1.0.8 release-verification callouts (lock fix + security F-01 + freshness) ---
-# Surfaced after the primary verdict: each can be a standalone reason a device
-# is misbehaving (stuck Inactive, plaintext token, stale binary) even when the
-# main data-path checks above look fine.
-if ($Findings.SvcVersionOld -or $Findings.LockFixMissing) {
-    Line ""
-    Line (">>> ALSO: OLD SERVICE BUILD (< 1.0.8). This device is missing the stuck-Inactive LOCK-STATE fix and the F-01/F-02/F-03/F-09 security remediations (see the '1.0.8 RELEASE VERIFICATION' section: version/marker below 1.0.8). Redeploy 1.0.8 (Intune package) or 1.1.8 (Electron app). Until then users can show Inactive while actually working.") "Yellow"
-}
-if ($Findings.SvcBelow131 -and -not $Findings.SvcVersionOld) {
-    Line ""
-    Line (">>> ALSO: SERVICE OLDER THAN 1.3.1. After a device reassign or a revoked key this build pauses the device until it is reinstalled; it can also crash on every service stop, restart itself after long standby, and send activity rows across IST midnight. Redeploy 1.3.1 (Intune package or desktop app).") "Yellow"
-}
-if ($Findings.LockReportedLocked) {
-    Line ""
-    Line (">>> ALSO: the service currently reports lock state = LOCKED (live pipe GET_LOCK_STATE). If the user is actually at their desk working, this is the stuck-Inactive symptom. On 1.0.8 the lock.reconcile self-heal should clear it within a minute; if it persists on 1.0.8, capture C:\ProgramData\ProgramMonitor\debugLogs\*-WindowService.json and grep 'lock.reconcile'.") "Yellow"
-}
-if ($Findings.TokenPlaintext) {
-    Line ""
-    Line (">>> ALSO: DEVICE TOKEN STORED AS PLAINTEXT (REG_SZ) under HKCU\$HkcuHelper\DeviceApiKey. That is the pre-F-01 storage format (F-01 stores it DPAPI-encrypted as REG_BINARY). Either an old helper is running, or the Electron deviceKeyStore overwrote the encrypted value with plaintext. Update to the 1.0.8 service / 1.1.8 app so the token is re-written encrypted. (The value itself was NOT printed.)") "Yellow"
-}
-if ($Findings.ShaStale) {
-    Line ""
-    Line (">>> ALSO: SERVICE BINARY IS STALE vs the Electron manifest (service-build.json SHA256 mismatch). The app shipped one binary but a different/older WindowService.exe or HelperService.exe is on disk - a failed or partial redeploy. Reinstall/repair the PiFocus desktop app so it re-lays the shipped binaries, then confirm the SHA matches.") "Yellow"
+foreach ($e in $script:Installed) {
+    $EF = $e.F
+    Out-Sub ('[' + $e.Name + '] service ' + $e.Service)
+    Out-KV 'Command line' $EF.ImagePath
+    Out-KV 'State' ('{0}, start type {1}{2}, account {3}, pid {4}, started {5}' -f $EF.State, $EF.StartMode, $(if ($EF.Delayed -eq 1) { ' (delayed)' } else { '' }), $EF.Account, $EF.SvcPid, (Fmt-Time $EF.SvcStarted))
+    Out-KV 'Last exit code' (Get-CodeText $EF.ExitCode)
+    Out-KV 'Recovery actions' (Short $EF.Failure 200)
+    Out-KV 'Permissions (SDDL)' $EF.Sddl
+    Out-KV 'Depends on' $(if ($EF.DependOn) { $EF.DependOn -join ', ' } else { '-' })
+    if ($EF.Ifeo.Count -gt 0) { Out-KV 'Debugger/IFEO settings' ($EF.Ifeo -join '; ') 'Yellow' }
+    Out-KV ('Named pipe \\.\pipe\' + $e.Pipe) $(if ($EF.PipeOk) { 'answers: ' + $EF.PipeRaw.Substring(3) } elseif ($EF.PipeError) { 'NO ANSWER: ' + $EF.PipeError } else { 'not checked' })
+    Out-KV 'Pause event' $(switch ($EF.PauseEvent) { 1 { 'SIGNALED (paused)' } 0 { 'not signaled (tracking)' } default { if ($null -ne $EF.PauseEvent) { 'not present (' + (Get-CodeText (-1 * $EF.PauseEvent)) + ')' } else { 'not checked' } } })
+    Out-KV 'Helper singleton' $(if ($EF.HelperMutex -eq 1) { 'held (a helper is running)' } elseif ($null -ne $EF.HelperMutex) { 'not present' } else { 'not checked' })
+    Out-KV ('HKLM\' + $e.Hklm) (($EF.Hklm.Keys | ForEach-Object { $_ + '=' + (Short ([string]$EF.Hklm[$_]) 60) }) -join '; ')
+    foreach ($u in @($EF.UserKeys)) { Out-KV ('  ' + (Split-Path $u.Profile -Leaf) + ' ' + $u.Key + '\' + $u.Name) $(if ($null -ne $u.Raw) { $u.Kind + ', ' + $u.Length + ' bytes (value hidden)' } else { Short ([string]$u.Value) 80 }) }
+    if ($EF.Key) { Out-KV 'Device key check' ('{0}{1}' -f $(if ($EF.KeyReadable) { 'decrypted ' + $EF.KeyHow } elseif ($EF.KeyHow) { 'not decrypted: ' + $EF.KeyHow } else { 'not checked' }), $(if ($EF.KeyReadable -and -not $EF.KeyLooksValid) { '; the key is not in the id.secret form' } else { '' })) }
+    if ($EF.Backend) { Out-KV 'Backend /agent/state' ('HTTP {0} {1} {2}' -f $EF.Backend.Status, $EF.Backend.Message, $EF.Backend.Device) }
+    if ($EF.Identity) { Out-KV 'Agent identity source' ('{0} (at {1})' -f $EF.Identity.Source, (Fmt-Time $EF.Identity.Time)) }
+
+    Out-Sub ('[' + $e.Name + '] files')
+    foreach ($f in @($EF.Files | Sort-Object { $_.Dir }, { $_.Name })) {
+        $flag = ''
+        if ($f.Missing.Count -gt 0) { $flag += ' MISSING DLLs: ' + ($f.Missing -join ', ') }
+        if ($f.Zone) { $flag += ' (' + $f.Zone + ', downloaded)' }
+        $pr = @($EF.Probe | Where-Object { $_.File -eq $f.Path }) | Select-Object -First 1
+        $pt = if ($pr) { if ($pr.Code -eq 0) { 'loads' } else { 'BLOCKED ' + $pr.Code } } else { '-' }
+        Out-Rep ('    {0,-24} {1,-14} {2,10:N0} B  {3}  {4,-10} {5,-26} {6,-6} {7}  {8}{9}' -f $f.Name, $f.Version, $f.Size, (Fmt-Time $f.Written), $f.Sig, (Short $f.Signer 26), $f.Machine, $pt, $f.Dir, $flag) $(if ($flag -match 'MISSING' -or $pt -match 'BLOCKED') { 'Red' } else { 'Gray' })
+        Out-Rep ('        sha256 ' + $f.Sha256) 'DarkGray'
+    }
+    foreach ($v in $EF.VersionFiles) { Out-KV ('version file ' + (Split-Path $v.Path -Leaf)) ('{0} ({1}, {2})' -f $v.Value, $v.Path, (Fmt-Time $v.Written)) }
+    foreach ($m in $EF.ManifestCheck) { Out-KV ('manifest ' + (Split-Path $m.File -Leaf)) ('{0} vs {1} {2}' -f $(if ($m.Match) { 'matches' } else { 'DIFFERS' }), $m.Manifest, $m.Version) }
+    foreach ($ai in $EF.AppInstalls) { Out-KV 'desktop app' ('{0} in {1} (written {2})' -f $ai.Version, $ai.Exe, (Fmt-Time $ai.Written)) }
+
+    Out-Sub ('[' + $e.Name + '] agent activity')
+    foreach ($svc in @($EF.Log.Keys)) {
+        $LogInfo = $EF.Log[$svc]
+        Out-KV ($svc + ' log') ('{0} lines in {1} files ({2:N1} MB); first {3}; last {4} ({5}); starts: {6}; versions: {7}' -f $LogInfo.Lines, $LogInfo.Files, ($LogInfo.Bytes / 1MB), (Fmt-Time $LogInfo.First), (Fmt-Time $LogInfo.Last), (Fmt-Age $LogInfo.Last), $LogInfo.Starts.Count, (($LogInfo.Versions.Keys | ForEach-Object { $_ + ' from ' + (Fmt-Time $LogInfo.Versions[$_]) }) -join ', '))
+    }
+    Out-KV 'Daily reports' ('{0} files in {1} days; last written {2}{3}' -f @($EF.Reports).Count, $Days, (Fmt-Time $EF.LastReportWrite), $(if ($EF.MissingDays.Count -gt 0) { '; weekdays with NO report: ' + ($EF.MissingDays -join ', ') } else { '' }))
+    if ($EF.Today) { Out-KV 'Today' ('active {0:N0} min, idle {1:N0} min; apps {2:N0} min, idle/locked/sleep {3:N0} min' -f ($EF.Today.Active / 60), ($EF.Today.Idle / 60), ($EF.Today.RealApps / 60), ($EF.Today.NoneApp / 60)) }
+    Out-Rep '    Backend calls (from the agent log):' 'Gray'
+    foreach ($h in @($EF.Http.Values | Sort-Object { $_.Path }, { $_.Status })) {
+        $col = if ($h.Status -ge 200 -and $h.Status -lt 300) { 'DarkGray' } else { 'Yellow' }
+        $extra = ''
+        if ($h.Msg) { $extra += ' - ' + $h.Msg }
+        if ($h.Code) { $extra += ' - ' + (Get-CodeText $h.Code) }
+        Out-Rep ('      {0,-6} {1,-34} {2,-9} x{3,-6} {4} .. {5}{6}' -f $h.Method, (Short $h.Path 34), $(if ($h.Status) { $h.Status } else { 'no answer' }), $h.Count, (Fmt-Time $h.First), (Fmt-Time $h.Last), $extra) $col
+    }
+    if ($EF.InstallRuns.Count -gt 0) {
+        Out-Rep '    Install history (install.ps1):' 'Gray'
+        foreach ($ir in @($EF.InstallRuns | Select-Object -Last 10)) { Out-Rep ('      {0}  {1}  {2}' -f (Fmt-Time $ir.Time), $ir.Version, $(if ($ir.Ok) { 'installed OK' } else { 'did NOT finish' })) $(if ($ir.Ok) { 'DarkGray' } else { 'Yellow' }) }
+    }
 }
 
-# Intermittent / historical issues - shown regardless of the primary verdict,
-# because the same device often has several transient problems over time.
-if ($script:Notable -and $script:Notable.Count -gt 0) {
-    Line ""
-    Line "  Intermittent / historical issues seen in the logs (may not be active now):" "Yellow"
-    foreach ($n in $script:Notable) { Line ("    - " + $n) "Yellow" }
+if ($Dev.Ime.Count -gt 0) {
+    Out-Sub 'Intune Management Extension (PiFocus app lines)'
+    foreach ($x in @($Dev.Ime | Select-Object -Last 40)) { Out-Rep ('    {0}  {1}' -f (Fmt-Time $x.Time), (Short $x.Text 220)) 'DarkGray' }
+}
+if ($Dev.Wer.Count -gt 0) {
+    Out-Sub 'Crash reports (Windows Error Reporting)'
+    foreach ($w in @($Dev.Wer | Sort-Object { $_.Time } | Select-Object -Last 20)) { Out-Rep ('    {0}  {1} {2} {3}: {4} {5} code 0x{6} offset 0x{7}' -f (Fmt-Time $w.Time), $w.Type, $w.App, $w.AppVer, $w.Module, $w.ModVer, $w.Code, $w.Offset) 'Yellow' }
 }
 
-#---------------------------------------------------------------- save report
-# IT team asked for a predictable, per-machine location AND a STABLE filename
-# instead of the user's Desktop with a timestamped filename. Reasoning:
-#   - Desktop can be OneDrive-redirected (C:\Users\<u>\OneDrive\Desktop\...)
-#     so collection scripts can't guess the path.
-#   - Timestamped filenames (PiFocusDiag_<HOST>_20260728-121233.logs) mean
-#     IT's fleet-wide log collector can't hardcode the path to fetch.
-#
-# Fix: single fixed filename `PiFocusDiag.logs`. Each run OVERWRITES the last.
-# Timestamp + hostname are already stamped INSIDE the report body (see
-# Section 0 "Run time" + "Computer" and the verdict block header), so the
-# report is still self-identifying without the collector needing to guess
-# the path.
-#
-# Fallback chain, first that succeeds wins:
-#   1. C:\pifocus\                          (preferred; needs admin to CREATE
-#                                            the folder the first time, but not
-#                                            to write to it after)
-#   2. C:\ProgramData\pifocus\              (any user can create + write here)
-#   3. User's Desktop                       (last resort - always writable)
-#   4. %TEMP%                               (very last resort)
-Line ""
-$outName = 'PiFocusDiag.logs'   # STABLE name -- overwrites each run for reliable collection
+Out-Sub 'What this run could not check'
+if ($script:Gaps.Count -eq 0) { Out-Rep '    nothing: every check ran' 'DarkGray' }
+foreach ($g in $script:Gaps) { Out-Rep ('    ' + $g) 'DarkYellow' }
+Out-KV 'Event logs read' ('{0} logs, {1} entries naming PiFocus' -f $Dev.EventLogsRead, $Dev.EventsMatched)
+Out-KV 'Run time' ('{0:N0} s' -f ((Get-Date) - $script:T0).TotalSeconds)
+foreach ($t in $script:Timing) { Out-Rep ('    ' + $t) 'DarkGray' }
 
-$candidates = @(
-    'C:\pifocus',
-    'C:\ProgramData\pifocus',
-    [Environment]::GetFolderPath('Desktop'),
-    $env:TEMP
-)
-
+#==============================================================================
+# 9. SAVE, ZIP, UPLOAD
+#==============================================================================
 $outPath = $null
-foreach ($dir in $candidates) {
-    if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+$outDir = $null
+foreach ($dir in @('C:\pifocus', 'C:\ProgramData\pifocus', (Join-Path ([string]$env:USERPROFILE) 'Desktop'), $env:TEMP)) {
+    if (-not $dir) { continue }
     try {
-        if (-not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
-        }
-        $candidate = Join-Path $dir $outName
-        # Out-File overwrites by default -- exactly what we want. The previous
-        # run's report is intentionally not kept (IT collection grabs the
-        # freshest run every time). Add -Force so a read-only leftover file
-        # from a prior version doesn't block the write.
-        $script:ReportLines | Out-File -FilePath $candidate -Encoding utf8 -Force -ErrorAction Stop
-        $outPath = $candidate
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+        $cand = Join-Path $dir 'PiFocusDiag.logs'
+        $script:Lines | Out-File -FilePath $cand -Encoding utf8 -Force -ErrorAction Stop
+        $outPath = $cand; $outDir = $dir
         break
-    } catch {
-        # Try next candidate silently -- fallbacks exist for exactly this case
-        continue
-    }
+    } catch { continue }
 }
 
-if ($outPath) {
-    Write-Host ""
-    Write-Host ("Full report saved to: {0}" -f $outPath) -ForegroundColor Green
-    Write-Host "Please send that file back to the PiFocus team." -ForegroundColor Green
-} else {
-    Write-Host ""
-    Write-Host "Could not write report file to ANY location (C:\pifocus, C:\ProgramData\pifocus, Desktop, %TEMP%). Copy the console output above manually." -ForegroundColor Yellow
-}
-
-# ---------------------------------------------------------------------------
-# Backend upload of the report (diagnostics ingest -- 3-call contract).
-# Intune cannot read a file back off the device, so we ALSO push the same
-# report to the backend. No auth (the script runs as SYSTEM and has none).
-#   1) POST /diagnostics/upload-url  -> reportId + fileKey + presigned uploadUrl + mimeType
-#   2) PUT the file to uploadUrl     -> Content-Type MUST equal mimeType (text/plain; S3 signs it)
-#   3) POST /diagnostics/{id}/uploaded -> flips the row PENDING -> UPLOADED
-# The SERVER picks the key -- one per run, so two diagnoses never overwrite and
-# there is no duplicate-key retry. IT reads a device's runs back with
-# GET /diagnostics?identifier=<serial-or-intuneDmId>. Entirely best-effort:
-# any failure appends one line and the script finishes normally; the local
-# file stays the primary artefact.
-#
-# NOTE: uploads to STAGE ($DiagUploadHost) by deliberate choice; the section-6
-# connectivity probe still targets PROD (where the AGENT sends its data).
-# ---------------------------------------------------------------------------
-if (-not $outPath) {
-    Write-Host ""
-    Write-Host "[WARN] No local report file was written, so there is nothing to upload. Copy the console output above manually." -ForegroundColor Yellow
-} else {
-    # Resolve identity BEFORE the try, so a WMI/registry failure shows as itself,
-    # not as an upload error. Send the SAME identifier the enrolment writes into
-    # the portal's device document: the BIOS serial on some machines, the Intune
-    # DM id on others. Send both when both exist -- the backend matches on either;
-    # at least one is required.
-    $serial = $null
-    try { $sn = (Get-CimInstance -ClassName Win32_BIOS -ErrorAction Stop).SerialNumber; if ($sn) { $serial = "$sn".Trim() } } catch {}
-    if ([string]::IsNullOrWhiteSpace($serial)) { $serial = $null }
-
-    # Intune DM id = DeviceClientId of the "MS DM Server" enrolment (a GUID). This
-    # is what the portal keys managed PCs on; NOT EntDMID. Guard hard so a missing
-    # value never becomes an empty object in the JSON body.
-    $dmId = $null
+# Evidence bundle: what was read, without activity contents or keys.
+$zipPath = $null
+if ($outDir -and -not $NoZip) {
     try {
-        $enr = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Enrollments\*' -ErrorAction SilentlyContinue |
-               Where-Object { $_.ProviderID -eq 'MS DM Server' -and $_.DeviceClientId }
-        if ($enr) { $dmId = "$((@($enr)[0]).DeviceClientId)".Trim() }
-    } catch {}
-    if ([string]::IsNullOrWhiteSpace($dmId)) { $dmId = $null }
+        $stageDir = Join-Path $env:TEMP ('PiFocusDiag-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+        Copy-Item -LiteralPath $outPath -Destination (Join-Path $stageDir 'PiFocusDiag.logs')
+        foreach ($e in $script:Installed) {
+            $ed = Join-Path $stageDir $e.Name
+            New-Item -ItemType Directory -Path $ed -Force | Out-Null
+            $ld = $e.F.LogDir
+            if ($ld -and (Test-Path -LiteralPath $ld)) {
+                New-Item -ItemType Directory -Path (Join-Path $ed 'debugLogs') -Force | Out-Null
+                foreach ($f in @(Get-ChildItem -LiteralPath $ld -Filter '*.json' -File | Where-Object { $_.LastWriteTime -ge $script:Since })) {
+                    $txt = Read-Text $f.FullName
+                    $txt = [regex]::Replace($txt, '"(requestBody|responseBody)":"(?:[^"\\]|\\.)*"', '"$1":"<removed>"')
+                    $txt = Hide-Secrets $txt
+                    Set-Content -LiteralPath (Join-Path $ed ('debugLogs\' + $f.Name)) -Value $txt -Encoding UTF8
+                }
+            }
+            foreach ($lf in @($e.F.MaintLogs) + @($e.F.AppLogs)) {
+                if ($lf -and (Test-Path -LiteralPath $lf)) {
+                    $name = (($lf -replace '^[A-Za-z]:\\', '') -replace '[\\/:]', '_')
+                    Set-Content -LiteralPath (Join-Path $ed $name) -Value (Hide-Secrets (Read-Text $lf)) -Encoding UTF8
+                }
+            }
+        }
+        foreach ($w in $Dev.Wer) { $wf = Get-ChildItem -LiteralPath $w.Path -Filter '*.wer' -File -ErrorAction SilentlyContinue | Select-Object -First 1; if ($wf) { Copy-Item -LiteralPath $wf.FullName -Destination (Join-Path $stageDir ('WER_' + (Split-Path $w.Path -Leaf) + '.wer')) -ErrorAction SilentlyContinue } }
+        ($script:Items | Sort-Object { $_.Last } | ForEach-Object { $it = $_; (@('Env', 'Stage', 'Sev', 'Class', 'Source', 'Count', 'First', 'Last', 'Text', 'Detail') | ForEach-Object { '{0,-7}: {1}' -f $_, $it[$_] }) -join "`r`n"; '' }) | Out-File (Join-Path $stageDir 'all-findings.txt') -Encoding utf8
+        ($script:Changes | Sort-Object { $_.Time } | ForEach-Object { '{0}  {1,-5} {2,-14} {3}' -f $_.Time.ToString('yyyy-MM-dd HH:mm:ss'), $_.Env, $_.Kind, $_.Text }) | Out-File (Join-Path $stageDir 'all-changes.txt') -Encoding utf8
+        ($Dev.Ime | ForEach-Object { '{0}  {1}  {2}' -f (Fmt-Time $_.Time), $_.File, $_.Text }) | Out-File (Join-Path $stageDir 'intune-lines.txt') -Encoding utf8
+        $zipPath = Join-Path $outDir 'PiFocusDiag.zip'
+        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+        Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -Force
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    } catch { $zipPath = $null; Write-Host ('Evidence zip not written: ' + $_.Exception.Message) -ForegroundColor Yellow }
+}
 
-    # agentVersion (optional) = the running service binary's FileVersion.
-    $agentVersion = $null
-    try { if ($RelSvcExe -and (Test-Path -LiteralPath $RelSvcExe)) { $agentVersion = (Get-Item -LiteralPath $RelSvcExe).VersionInfo.FileVersion } } catch {}
+Write-Host ''
+if ($outPath) {
+    Write-Host ('Report saved to : ' + $outPath) -ForegroundColor Green
+    if ($zipPath) { Write-Host ('Evidence (zip)  : ' + $zipPath) -ForegroundColor Green }
+} else {
+    Write-Host 'Could not write the report anywhere (C:\pifocus, C:\ProgramData\pifocus, Desktop, TEMP). Copy the text above.' -ForegroundColor Yellow
+}
 
-    # Surface exactly what will be sent + what IT queries back with. (The serial
-    # is already shown in section 0; the DM id is a device GUID, not a secret.)
-    Write-Host ""
-    Write-Host ("  Diagnostics upload identity:  serialNumber={0}  intuneDmId={1}" -f `
-        $(if ($serial) { $serial } else { '(none)' }), $(if ($dmId) { $dmId } else { '(none - not Intune-enrolled)' })) -ForegroundColor Cyan
-
+# Upload the report to the backend (3-call contract; best effort).
+#   1) POST /diagnostics/upload-url  -> reportId + presigned uploadUrl + mimeType
+#   2) PUT the file to uploadUrl     (Content-Type must equal mimeType)
+#   3) POST /diagnostics/{id}/uploaded
+# IT reads it back with GET /diagnostics?identifier=<serial or Intune device id>.
+if ($outPath -and -not $NoUpload) {
+    $serial = if ($Dev.Serial -and -not $Dev.SerialPlaceholder) { $Dev.Serial } elseif ($Dev.Serial) { $Dev.Serial } else { $null }
+    $dmId = $Dev.IntuneDmId
     if (-not $serial -and -not $dmId) {
-        Write-Host "[WARN] No BIOS serial and no Intune DM id on this device -- the backend needs at least one to file the report, so upload was skipped. The local file is still valid." -ForegroundColor Yellow
+        Write-Host 'Not uploaded: this device has no serial number and no Intune device id. Send the report file instead.' -ForegroundColor Yellow
     } else {
         try {
-            # Old boxes default below TLS 1.2; the backend/S3 endpoints require it.
-            [Net.ServicePointManager]::SecurityProtocol =
-                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-
-            $diagBase = "https://$DiagUploadHost/pi-os-backend/v1/pi-focus-business/diagnostics"
-            $size     = (Get-Item -LiteralPath $outPath).Length
-
-            # Body carries ONLY the identifiers we actually have (never an empty
-            # object -- that fails the backend's type check).
-            $slot = @{
-                deviceName = $env:COMPUTERNAME
-                fileSize   = [int]$size
-                capturedAt = (Get-Date).ToUniversalTime().ToString('o')
-            }
-            if ($serial)       { $slot.serialNumber = $serial }
-            if ($dmId)         { $slot.intuneDmId   = $dmId }
-            if ($agentVersion) { $slot.agentVersion = "$agentVersion" }
-
-            # STEP 1 -- ask for an upload slot.
-            $ticket = Invoke-RestMethod -Method Post -Uri "$diagBase/upload-url" `
-                -ContentType 'application/json' -Body ($slot | ConvertTo-Json -Compress) `
-                -TimeoutSec 60 -ErrorAction Stop
-            # Response is wrapped: { data: { reportId, uploadUrl, mimeType, fileKey, ... }, success }.
-            # Fall back to a flat body in case the shape ever changes.
+            try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+            $base = 'https://' + $script:DiagUploadHost + $script:ApiPrefix + '/diagnostics'
+            $agentVersion = $null
+            $anyWs = @($script:Installed | Where-Object { $_.F.WsFile } | Select-Object -First 1)
+            if ($anyWs.Count -gt 0) { $agentVersion = $anyWs[0].F.WsFile.Version }
+            $slot = @{ deviceName = $env:COMPUTERNAME; fileSize = [int](Get-Item -LiteralPath $outPath).Length; capturedAt = (Get-Date).ToUniversalTime().ToString('o') }
+            if ($serial) { $slot.serialNumber = $serial }
+            if ($dmId) { $slot.intuneDmId = $dmId }
+            if ($agentVersion) { $slot.agentVersion = [string]$agentVersion }
+            $ticket = Invoke-RestMethod -Method Post -Uri ($base + '/upload-url') -ContentType 'application/json' -Body ($slot | ConvertTo-Json -Compress) -TimeoutSec 60 -ErrorAction Stop
             $td = if ($ticket.data) { $ticket.data } else { $ticket }
-            if ([string]::IsNullOrWhiteSpace($td.uploadUrl) -or [string]::IsNullOrWhiteSpace($td.reportId)) {
-                throw 'upload-url response missing uploadUrl / reportId'
-            }
-            $ctype = if ($td.mimeType) { "$($td.mimeType)" } else { 'text/plain' }
-
-            # STEP 2 -- PUT the raw file. -InFile (NOT -Body) keeps the bytes verbatim
-            # so the count matches fileSize; Content-Type MUST equal mimeType (S3 signs
-            # it, a mismatch is a 403). Silence the PS 5.1 progress bar; restore after.
-            $prevProgress = $ProgressPreference
-            $ProgressPreference = 'SilentlyContinue'
-            try {
-                Invoke-WebRequest -Method Put -Uri $td.uploadUrl -InFile $outPath `
-                    -ContentType $ctype -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop | Out-Null
-            } finally {
-                $ProgressPreference = $prevProgress
-            }
-
-            # STEP 3 -- confirm (PENDING -> UPLOADED). NO body: the backend reads the
-            # object's real size from S3 itself. Call it only after the PUT returned
-            # 200; if the PUT never landed this answers 400 and the row stays PENDING.
-            Invoke-RestMethod -Method Post -Uri ("{0}/{1}/uploaded" -f $diagBase, $td.reportId) `
-                -TimeoutSec 60 -ErrorAction Stop | Out-Null
-
+            if (-not $td.uploadUrl -or -not $td.reportId) { throw 'upload-url answer has no uploadUrl / reportId' }
+            $ctype = if ($td.mimeType) { [string]$td.mimeType } else { 'text/plain' }
+            Invoke-WebRequest -Method Put -Uri $td.uploadUrl -InFile $outPath -ContentType $ctype -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop | Out-Null
+            Invoke-RestMethod -Method Post -Uri ('{0}/{1}/uploaded' -f $base, $td.reportId) -TimeoutSec 60 -ErrorAction Stop | Out-Null
             $idUsed = if ($serial) { $serial } else { $dmId }
-            $script:ReportLines += "Diagnostics uploaded: reportId=$($td.reportId) key=$($td.fileKey)"
-            Write-Host ""
-            Write-Host "==============================================================================" -ForegroundColor Green
-            Write-Host ("  Report uploaded to the backend (reportId {0})." -f $td.reportId) -ForegroundColor Green
-            Write-Host ("  IT reads it back:  GET /pi-os-backend/v1/pi-focus-business/diagnostics?identifier={0}" -f $idUsed) -ForegroundColor Green
-            Write-Host "  (needs the read:diagnostics permission; newest run first, each row carries its downloadUrl)" -ForegroundColor Green
-            Write-Host "==============================================================================" -ForegroundColor Green
-        }
-        catch {
-            $script:ReportLines += "Diagnostics upload failed: $($_.Exception.Message)"
-            Write-Host ""
-            Write-Host ("[WARN] Backend upload failed: {0}. The local report at {1} is still valid -- send that instead." -f $_.Exception.Message, $outPath) -ForegroundColor Yellow
+            Write-Host ('Report uploaded : reportId ' + $td.reportId + ' (IT reads it with GET ' + $script:ApiPrefix + '/diagnostics?identifier=' + $idUsed + ')') -ForegroundColor Green
+        } catch {
+            Write-Host ('Report NOT uploaded: ' + $_.Exception.Message + '. Send ' + $outPath + ' instead.') -ForegroundColor Yellow
         }
     }
-}
-
-# Tell IT exactly which folders to zip-and-attach for deeper investigation.
-# Existence-tested so the list only shows paths actually present on this device.
-Write-Host ""
-Write-Host "If the PiFocus team asks for more, please also zip and attach these (whichever exist):" -ForegroundColor Cyan
-$ToCollect = @(
-    $InstallLog,
-    $DebugLogDir,
-    $ReportsDir,
-    "C:\ProgramData\Microsoft\Windows\WER\ReportArchive\",
-    "C:\ProgramData\Microsoft\Windows\WER\ReportQueue\"
-)
-if ($ElectronAppLog)   { $ToCollect += $ElectronAppLog }
-if ($ElectronUserData) {
-    $ToCollect += (Join-Path $ElectronUserData "Crashpad\reports\")
-    $ToCollect += (Join-Path $ElectronUserData "Crash Reports\reports\")
-}
-if ($ElectronUserTemp) { $ToCollect += (Join-Path $ElectronUserTemp "pifocus_service_*.log") }
-foreach ($p in $ToCollect) {
-    $exists = $false
-    try {
-        if ($p -match "\*") { $exists = $null -ne (Get-ChildItem $p -ErrorAction SilentlyContinue) }
-        else                { $exists = Test-Path $p }
-    } catch {}
-    $mark = if ($exists) { "[exists]" } else { "[absent]" }
-    $color = if ($exists) { "Gray" } else { "DarkGray" }
-    Write-Host ("  $mark  $p") -ForegroundColor $color
 }
