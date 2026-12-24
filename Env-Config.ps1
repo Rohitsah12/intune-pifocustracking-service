@@ -37,7 +37,7 @@ function Get-PiFocusEnv {
             GlobalModeEvent     = 'Global\PiFocusModeChangedStage'
             GlobalHelperMutex   = 'Global\PiFocusHelperSingletonStage'
             ApiHost             = 'stage-api.penpencil.co'
-            WsHost              = 'stage-pi-os-backend.penpencil.co'
+            WsHost              = 'pi-os-backend-stage.penpencil.co'
         }
     }
 
