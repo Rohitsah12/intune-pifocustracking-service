@@ -51,6 +51,12 @@ Each run appends to `C:\ProgramData\PiFocus\Logs\Remediation.log` (next to `Inst
 `…\PiFocusStage\Logs\` for stage), rotated at 1 MB. Detection output also shows in the
 Intune remediation report per device.
 
+## The installer's own check task
+`install.ps1` also registers a scheduled task, "PiFocus Service Check". It starts a service
+that is not running, every 10 minutes and after every unlock. This pair is still the only
+thing that repairs a disabled start mode, cleared recovery actions or a wedged main loop,
+and the only one that helps devices installed by a package without the task.
+
 ## Agent 1.3.1
 The pair works unchanged with the 1.3.1 agent; there is no need to re-upload it for 1.3.1.
 - `install.ps1` sets `failureflag 1` itself since 1.3.0, so the flag check only fires on

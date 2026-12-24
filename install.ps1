@@ -212,6 +212,10 @@ Write-Log "----------------------------------------------------------------"
 # ------------------------------
 # Stop existing service
 # ------------------------------
+# The check task of an earlier install would start the service again in the
+# middle of the copy. It is registered again before the service starts.
+Unregister-ScheduledTask -TaskName $cfg.ServiceTaskName -Confirm:$false -ErrorAction SilentlyContinue
+
 Write-Log "Stopping existing service..."
 cmd.exe /c "sc stop $ServiceName" | Out-Null
 Start-Sleep 3
@@ -672,11 +676,70 @@ catch {
 Write-Log "PiFocus Agent Versioning Completed Successfully"
 
 # ------------------------------
-# Verify + Start service  (version.txt is already on disk, so the service reads the
-# correct version the moment it comes up)
+# Check task: starts the service again when it is down
 # ------------------------------
-Write-Log "Starting service..."
-cmd.exe /c "sc start $ServiceName"
+# The recovery actions above only cover a service that ENDED. When a START times
+# out (the new process did not answer within 30 s, System log 7009 and 7000),
+# Windows does not try again, and only SYSTEM and administrators may start the
+# service. It then stayed down until the next reboot (field, 22 Dec 2026). When
+# the service is running, the task does nothing: sc.exe ends with 1056.
+$taskXml = @"
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts $ServiceName again if it is not running. Result 0x420 (1056) means that it was already running.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition><Interval>PT10M</Interval></Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+    </TimeTrigger>
+    <SessionStateChangeTrigger>
+      <Delay>PT30S</Delay>
+      <StateChange>SessionUnlock</StateChange>
+    </SessionStateChangeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="System"><UserId>S-1-5-18</UserId></Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="System">
+    <Exec><Command>%SystemRoot%\System32\sc.exe</Command><Arguments>start $ServiceName</Arguments></Exec>
+  </Actions>
+</Task>
+"@
+try {
+    Register-ScheduledTask -TaskName $cfg.ServiceTaskName -Xml $taskXml -Force -ErrorAction Stop | Out-Null
+    Write-Log "Check task registered: '$($cfg.ServiceTaskName)' (every 10 minutes and after every unlock)"
+}
+catch {
+    Write-Log "Check task could not be registered; a service that is down stays down until the next reboot: $_" "ERROR"
+}
+
+# ------------------------------
+# Start the service and make sure it runs  (version.txt is already on disk, so the
+# service reads the correct version the moment it comes up)
+# ------------------------------
+$serviceRunning = $false
+for ($attempt = 1; $attempt -le 3 -and -not $serviceRunning; $attempt++) {
+    Write-Log "Starting service (attempt $attempt/3)..."
+    $startResult = cmd.exe /c "sc start $ServiceName"   # up to 30 s; 1056 = already running
+    $startExit = $LASTEXITCODE
+    for ($wait = 0; $wait -lt 20 -and -not $serviceRunning; $wait += 2) {
+        Start-Sleep 2
+        $serviceRunning = (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status -eq 'Running'
+    }
+    if (-not $serviceRunning) {
+        Write-Log ("The service did not start: sc.exe exit {0}: {1}" -f $startExit, (($startResult -join ' ') -replace '\s+', ' ').Trim()) "WARN"
+    }
+}
+if ($serviceRunning) { Write-Log "Service is running" }
+else { Write-Log "SERVICE IS NOT RUNNING after 3 attempts. The check task keeps trying." "ERROR" }
 
 # Final verdict banner -- the last thing in the install log is a
 # self-contained pass/fail summary. If this line is present with all
@@ -685,5 +748,5 @@ cmd.exe /c "sc start $ServiceName"
 # failed silently and the install log will show it.
 Write-Log "================================================================"
 Write-Log "==== PiFocus Agent Installed Successfully ===="
-Write-Log ("VERDICT env={0} version={1} Helper_fresh={2} Window_fresh={3}" -f $cfg.EnvName, $version, $dstHelperFresh, $dstWindowFresh)
+Write-Log ("VERDICT env={0} version={1} Helper_fresh={2} Window_fresh={3} Service_running={4}" -f $cfg.EnvName, $version, $dstHelperFresh, $dstWindowFresh, $serviceRunning)
 Write-Log "================================================================"

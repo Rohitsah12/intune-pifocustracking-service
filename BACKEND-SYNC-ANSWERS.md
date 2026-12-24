@@ -61,6 +61,8 @@ instruction is older than what it already applied.
 
 **Three processes. One is a real service. There is no Scheduled Task anywhere** (grepped `schtasks`,
 `Register-ScheduledTask`, `ITaskService`, `RunOnce` across all four repos — zero hits).
+Since Dec 2026 `install.ps1` adds one on company devices, "PiFocus Service Check": it only starts
+WindowService again when it is down.
 
 | | **WindowService.exe** | **HelperService.exe** | **piFocus Business** (Electron) |
 |---|---|---|---|

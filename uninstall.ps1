@@ -33,6 +33,9 @@ Write-Host "AgentDir: $AgentDir"
 Write-Host "PData:    $ProgramDataDir"
 Write-Host "Registry: $HklmRoot"
 
+# The check task first: it would start the service again.
+Unregister-ScheduledTask -TaskName $cfg.ServiceTaskName -Confirm:$false -ErrorAction SilentlyContinue
+
 # Try stop service
 cmd.exe /c "sc stop `"$ServiceName`" >nul 2>&1"
 Start-Sleep 3
